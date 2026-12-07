@@ -1,0 +1,47 @@
+name: Build and Verify Privacy Purifier
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSYS2 UCRT64
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: mingw-w64-ucrt-x86_64-gcc
+
+      - name: Build QQScreenShotGuard and QQScreenShotClean
+        shell: pwsh
+        run: |
+          $env:PATH = "C:\msys64\ucrt64\bin;" + $env:PATH
+          .\build.ps1
+
+      - name: Setup Python for verification
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Python test dependencies
+        run: python -m pip install --upgrade pip pillow numpy opencv-python-headless
+
+      - name: Run adversarial purifier verification suite
+        run: python .\tests\verify_purifier.py
+
+      - name: Upload built executables
+        uses: actions/upload-artifact@v4
+        with:
+          name: QQScreenShot-Privacy-Tools
+          path: |
+            QQScreenShot/Bin/QQScreenShotGuard.exe
+            QQScreenShot/Bin/QQScreenShotClean.exe

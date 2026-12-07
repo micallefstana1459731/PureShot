@@ -30,3 +30,12 @@
 *.exe
 *.out
 *.app
+
+# Privacy guard & build artifacts
+build/
+*.privacy_tmp
+.privacy_backup/
+privacy_guard.log
+*.7z
+__pycache__/
+tests/tmp_outputs/

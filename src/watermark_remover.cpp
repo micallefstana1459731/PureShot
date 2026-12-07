@@ -1,0 +1,944 @@
+#include "watermark_remover.h"
+#include "gdiplus_codec.h"
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <bcrypt.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+namespace qqss {
+
+namespace {
+
+// Fast xoshiro256** PRNG seeded from Windows BCryptGenRandom
+struct FastRng {
+    uint64_t s[4]{};
+
+    FastRng() {
+        uint8_t seed[32]{};
+        if (BCryptGenRandom(nullptr, seed, sizeof(seed), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
+            uint64_t fallback = GetTickCount64() ^ reinterpret_cast<uintptr_t>(this);
+            for (int i = 0; i < 4; ++i) {
+                fallback = fallback * 6364136223846793005ULL + 1442695040888963407ULL;
+                s[i] = fallback | 1ULL;
+            }
+        } else {
+            std::memcpy(s, seed, sizeof(s));
+            if ((s[0] | s[1] | s[2] | s[3]) == 0) {
+                s[0] = 0x9E3779B97F4A7C15ULL;
+            }
+        }
+    }
+
+    static inline uint64_t rotl(uint64_t x, int k) {
+        return (x << k) | (x >> (64 - k));
+    }
+
+    inline uint64_t next_u64() {
+        uint64_t result = rotl(s[1] * 5, 7) * 9;
+        uint64_t t = s[1] << 17;
+        s[2] ^= s[0];
+        s[3] ^= s[1];
+        s[1] ^= s[2];
+        s[0] ^= s[3];
+        s[2] ^= t;
+        s[3] = rotl(s[3], 45);
+        return result;
+    }
+
+    // Uniform float in [-1.0, 1.0]
+    inline float next_signed() {
+        uint32_t u = static_cast<uint32_t>(next_u64() >> 40);
+        return (static_cast<float>(u) / 8388607.5f) - 1.0f;
+    }
+};
+
+inline uint8_t clamp_u8(int v) {
+    if (v < 0) return 0;
+    if (v > 255) return 255;
+    return static_cast<uint8_t>(v);
+}
+
+inline uint8_t clamp_u8_f(float v) {
+    if (v <= 0.0f) return 0;
+    if (v >= 255.0f) return 255;
+    return static_cast<uint8_t>(v + 0.5f);
+}
+
+// Stage 1: Alpha channel sanitization
+bool sanitize_alpha(ImageBuffer& img) {
+    size_t n = img.pixel_count();
+    bool all_near_opaque = true;
+    for (size_t i = 0; i < n; ++i) {
+        if (img.pixels[i * 4 + 3] < 252) {
+            all_near_opaque = false;
+            break;
+        }
+    }
+    if (all_near_opaque) {
+        bool changed = img.has_alpha;
+        for (size_t i = 0; i < n; ++i) {
+            if (img.pixels[i * 4 + 3] != 255) {
+                img.pixels[i * 4 + 3] = 255;
+                changed = true;
+            }
+        }
+        img.has_alpha = false;
+        return changed;
+    }
+
+    img.has_alpha = true;
+    for (size_t i = 0; i < n; ++i) {
+        uint8_t a = img.pixels[i * 4 + 3];
+        if (a >= 252) {
+            a = 255;
+        } else if (a <= 3) {
+            a = 0;
+        } else {
+            a = static_cast<uint8_t>(((static_cast<int>(a) + 2) / 4) * 4);
+        }
+        img.pixels[i * 4 + 3] = a;
+    }
+    return false;
+}
+
+// Stage 2: Range-gated selective median + fast LUT-based edge-preserving bilateral filter
+void remove_spatial_screen_watermark(ImageBuffer& img, WatermarkLevel level, PurifyStats* stats) {
+    int radius = (level == WatermarkLevel::Light) ? 1 : 2;
+    int flat_span_thresh = 6;
+    float sigma_color = 7.0f;
+    int passes = 1;
+
+    if (level == WatermarkLevel::Standard) {
+        flat_span_thresh = 16;
+        sigma_color = 12.0f;
+        passes = 1;
+    } else if (level == WatermarkLevel::Strong) {
+        flat_span_thresh = 26;
+        sigma_color = 18.0f;
+        passes = 2;
+    }
+
+    // Precompute color distance LUT [0..765] for fast bilateral weighting
+    std::array<float, 766> range_lut{};
+    float inv_2sc2 = 1.0f / (2.0f * sigma_color * sigma_color);
+    for (int d = 0; d < 766; ++d) {
+        // Approximate per-channel average diff
+        float avg_d = static_cast<float>(d) / 3.0f;
+        range_lut[d] = std::exp(-(avg_d * avg_d) * inv_2sc2);
+    }
+
+    // Precompute spatial Gaussian weights for (2*radius+1) x (2*radius+1)
+    float sigma_space = (radius == 1) ? 1.2f : 1.8f;
+    float inv_2ss2 = 1.0f / (2.0f * sigma_space * sigma_space);
+    float spatial_w[5][5]{};
+    for (int dy = -radius; dy <= radius; ++dy) {
+        for (int dx = -radius; dx <= radius; ++dx) {
+            float d2 = static_cast<float>(dx * dx + dy * dy);
+            spatial_w[dy + radius][dx + radius] = std::exp(-d2 * inv_2ss2);
+        }
+    }
+
+    int w = img.width;
+    int h = img.height;
+    std::vector<uint8_t> src = img.pixels;
+    std::vector<uint8_t> dst = img.pixels;
+
+    size_t flat_cnt = 0;
+    size_t edge_cnt = 0;
+
+    std::array<uint8_t, 25> win_r{};
+    std::array<uint8_t, 25> win_g{};
+    std::array<uint8_t, 25> win_b{};
+
+    for (int pass = 0; pass < passes; ++pass) {
+        if (pass > 0) {
+            src.swap(dst);
+        }
+
+        for (int y = 0; y < h; ++y) {
+            int y0 = std::max(0, y - radius);
+            int y1 = std::min(h - 1, y + radius);
+            for (int x = 0; x < w; ++x) {
+                int x0 = std::max(0, x - radius);
+                int x1 = std::min(w - 1, x + radius);
+
+                int count = 0;
+                uint8_t rmin = 255, rmax = 0;
+                uint8_t gmin = 255, gmax = 0;
+                uint8_t bmin = 255, bmax = 0;
+
+                for (int ny = y0; ny <= y1; ++ny) {
+                    const uint8_t* row = src.data() + static_cast<size_t>(ny) * static_cast<size_t>(w) * 4;
+                    for (int nx = x0; nx <= x1; ++nx) {
+                        uint8_t r = row[nx * 4 + 0];
+                        uint8_t g = row[nx * 4 + 1];
+                        uint8_t b = row[nx * 4 + 2];
+                        win_r[count] = r;
+                        win_g[count] = g;
+                        win_b[count] = b;
+                        ++count;
+                        if (r < rmin) rmin = r;
+                        if (r > rmax) rmax = r;
+                        if (g < gmin) gmin = g;
+                        if (g > gmax) gmax = g;
+                        if (b < bmin) bmin = b;
+                        if (b > bmax) bmax = b;
+                    }
+                }
+
+                int max_span = std::max({rmax - rmin, gmax - gmin, bmax - bmin});
+                size_t out_idx = (static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)) * 4;
+
+                if (max_span <= flat_span_thresh && count > 0) {
+                    int mid = count / 2;
+                    std::nth_element(win_r.begin(), win_r.begin() + mid, win_r.begin() + count);
+                    std::nth_element(win_g.begin(), win_g.begin() + mid, win_g.begin() + count);
+                    std::nth_element(win_b.begin(), win_b.begin() + mid, win_b.begin() + count);
+                    dst[out_idx + 0] = win_r[mid];
+                    dst[out_idx + 1] = win_g[mid];
+                    dst[out_idx + 2] = win_b[mid];
+                    dst[out_idx + 3] = src[out_idx + 3];
+                    if (pass == 0) ++flat_cnt;
+                } else {
+                    const uint8_t cr = src[out_idx + 0];
+                    const uint8_t cg = src[out_idx + 1];
+                    const uint8_t cb = src[out_idx + 2];
+
+                    float sum_w = 0.0f;
+                    float sum_r = 0.0f, sum_g = 0.0f, sum_b = 0.0f;
+
+                    for (int ny = y0; ny <= y1; ++ny) {
+                        const uint8_t* row = src.data() + static_cast<size_t>(ny) * static_cast<size_t>(w) * 4;
+                        int sy = ny - y + radius;
+                        for (int nx = x0; nx <= x1; ++nx) {
+                            int sx = nx - x + radius;
+                            uint8_t r = row[nx * 4 + 0];
+                            uint8_t g = row[nx * 4 + 1];
+                            uint8_t b = row[nx * 4 + 2];
+                            int diff_sum = std::abs(static_cast<int>(r) - cr) +
+                                           std::abs(static_cast<int>(g) - cg) +
+                                           std::abs(static_cast<int>(b) - cb);
+                            float wt = spatial_w[sy][sx] * range_lut[diff_sum];
+                            sum_w += wt;
+                            sum_r += wt * static_cast<float>(r);
+                            sum_g += wt * static_cast<float>(g);
+                            sum_b += wt * static_cast<float>(b);
+                        }
+                    }
+
+                    if (sum_w > 1e-6f) {
+                        dst[out_idx + 0] = clamp_u8_f(sum_r / sum_w);
+                        dst[out_idx + 1] = clamp_u8_f(sum_g / sum_w);
+                        dst[out_idx + 2] = clamp_u8_f(sum_b / sum_w);
+                    }
+                    dst[out_idx + 3] = src[out_idx + 3];
+                    if (pass == 0) ++edge_cnt;
+                }
+            }
+        }
+    }
+
+    img.pixels.swap(dst);
+    if (stats) {
+        stats->flat_pixels_median_filtered = flat_cnt;
+        stats->edge_pixels_bilateral_filtered = edge_cnt;
+    }
+}
+
+// 1-level 2D Haar DWT in-place helper on an aligned subgrid of (bw x bh) where bw, bh are even
+void haar_dwt_2d_forward(std::vector<float>& band, int stride, int bw, int bh) {
+    int hw = bw / 2;
+    int hh = bh / 2;
+    std::vector<float> tmp(static_cast<size_t>(bw) * static_cast<size_t>(bh));
+
+    // Horizontal pass
+    for (int y = 0; y < bh; ++y) {
+        const float* row = band.data() + static_cast<size_t>(y) * stride;
+        float* trow = tmp.data() + static_cast<size_t>(y) * bw;
+        for (int x = 0; x < hw; ++x) {
+            float a = row[x * 2];
+            float b = row[x * 2 + 1];
+            trow[x] = (a + b) * 0.5f;
+            trow[hw + x] = (a - b) * 0.5f;
+        }
+    }
+
+    // Vertical pass
+    for (int y = 0; y < hh; ++y) {
+        const float* r0 = tmp.data() + static_cast<size_t>(y * 2) * bw;
+        const float* r1 = tmp.data() + static_cast<size_t>(y * 2 + 1) * bw;
+        float* d_top = band.data() + static_cast<size_t>(y) * stride;
+        float* d_bot = band.data() + static_cast<size_t>(hh + y) * stride;
+        for (int x = 0; x < bw; ++x) {
+            d_top[x] = (r0[x] + r1[x]) * 0.5f;
+            d_bot[x] = (r0[x] - r1[x]) * 0.5f;
+        }
+    }
+}
+
+void haar_dwt_2d_inverse(std::vector<float>& band, int stride, int bw, int bh) {
+    int hw = bw / 2;
+    int hh = bh / 2;
+    std::vector<float> tmp(static_cast<size_t>(bw) * static_cast<size_t>(bh));
+
+    // Inverse vertical pass
+    for (int y = 0; y < hh; ++y) {
+        const float* s_top = band.data() + static_cast<size_t>(y) * stride;
+        const float* s_bot = band.data() + static_cast<size_t>(hh + y) * stride;
+        float* r0 = tmp.data() + static_cast<size_t>(y * 2) * bw;
+        float* r1 = tmp.data() + static_cast<size_t>(y * 2 + 1) * bw;
+        for (int x = 0; x < bw; ++x) {
+            r0[x] = s_top[x] + s_bot[x];
+            r1[x] = s_top[x] - s_bot[x];
+        }
+    }
+
+    // Inverse horizontal pass
+    for (int y = 0; y < bh; ++y) {
+        const float* trow = tmp.data() + static_cast<size_t>(y) * bw;
+        float* row = band.data() + static_cast<size_t>(y) * stride;
+        for (int x = 0; x < hw; ++x) {
+            float l = trow[x];
+            float h = trow[hw + x];
+            row[x * 2] = l + h;
+            row[x * 2 + 1] = l - h;
+        }
+    }
+}
+
+struct Dct8x8 {
+    float c[8][8]{};
+    Dct8x8() {
+        constexpr double pi = 3.14159265358979323846;
+        for (int k = 0; k < 8; ++k) {
+            double alpha = (k == 0) ? std::sqrt(1.0 / 8.0) : std::sqrt(2.0 / 8.0);
+            for (int n = 0; n < 8; ++n) {
+                c[k][n] = static_cast<float>(alpha * std::cos(((2.0 * n + 1.0) * k * pi) / 16.0));
+            }
+        }
+    }
+
+    void forward(const float in[8][8], float out[8][8]) const {
+        float tmp[8][8]{};
+        for (int i = 0; i < 8; ++i) {
+            for (int k = 0; k < 8; ++k) {
+                float s = 0.0f;
+                for (int n = 0; n < 8; ++n) s += in[i][n] * c[k][n];
+                tmp[i][k] = s;
+            }
+        }
+        for (int k = 0; k < 8; ++k) {
+            for (int j = 0; j < 8; ++j) {
+                float s = 0.0f;
+                for (int n = 0; n < 8; ++n) s += c[k][n] * tmp[n][j];
+                out[k][j] = s;
+            }
+        }
+    }
+
+    void inverse(const float in[8][8], float out[8][8]) const {
+        float tmp[8][8]{};
+        for (int i = 0; i < 8; ++i) {
+            for (int n = 0; n < 8; ++n) {
+                float s = 0.0f;
+                for (int k = 0; k < 8; ++k) s += in[i][k] * c[k][n];
+                tmp[i][n] = s;
+            }
+        }
+        for (int n = 0; n < 8; ++n) {
+            for (int j = 0; j < 8; ++j) {
+                float s = 0.0f;
+                for (int k = 0; k < 8; ++k) s += c[k][n] * tmp[k][j];
+                out[n][j] = s;
+            }
+        }
+    }
+};
+
+// Stage 3: Haar DWT detail-band scrubbing + shifted 8x8 DCT perturbation + chroma smoothing
+void scrub_frequency_domain(ImageBuffer& img, WatermarkLevel level, FastRng& rng) {
+    int w = img.width;
+    int h = img.height;
+    size_t n = img.pixel_count();
+
+    std::vector<float> Y(n), Cb(n), Cr(n);
+    for (size_t i = 0; i < n; ++i) {
+        float r = static_cast<float>(img.pixels[i * 4 + 0]);
+        float g = static_cast<float>(img.pixels[i * 4 + 1]);
+        float b = static_cast<float>(img.pixels[i * 4 + 2]);
+        Y[i] = 0.299f * r + 0.587f * g + 0.114f * b;
+        Cb[i] = 128.0f - 0.168736f * r - 0.331264f * g + 0.5f * b;
+        Cr[i] = 128.0f + 0.5f * r - 0.418688f * g - 0.081312f * b;
+    }
+
+    // 3a. Mild chroma smoothing (3x3 separable box/weighted average)
+    {
+        std::vector<float> cb2(n), cr2(n);
+        for (int y = 0; y < h; ++y) {
+            int ym = std::max(0, y - 1);
+            int yp = std::min(h - 1, y + 1);
+            for (int x = 0; x < w; ++x) {
+                int xm = std::max(0, x - 1);
+                int xp = std::min(w - 1, x + 1);
+                float sb = 0.0f, sr = 0.0f;
+                for (int ny : {ym, y, yp}) {
+                    for (int nx : {xm, x, xp}) {
+                        size_t idx = static_cast<size_t>(ny) * w + nx;
+                        sb += Cb[idx];
+                        sr += Cr[idx];
+                    }
+                }
+                size_t cidx = static_cast<size_t>(y) * w + x;
+                cb2[cidx] = sb / 9.0f;
+                cr2[cidx] = sr / 9.0f;
+            }
+        }
+        Cb.swap(cb2);
+        Cr.swap(cr2);
+    }
+
+    // 3b. 1-Level (and 2-Level in Strong) Haar DWT detail-band scrubbing on Y
+    int bw = (w / 4) * 4;
+    int bh = (h / 4) * 4;
+    if (bw >= 8 && bh >= 8) {
+        float dwt_atten = (level == WatermarkLevel::Strong) ? 0.52f : 0.72f;
+        float dwt_jitter = (level == WatermarkLevel::Strong) ? 3.0f : 1.6f;
+
+        haar_dwt_2d_forward(Y, w, bw, bh);
+
+        int hw = bw / 2;
+        int hh = bh / 2;
+        if (level == WatermarkLevel::Strong && hw >= 4 && hh >= 4) {
+            // Level 2 Haar on LL1
+            haar_dwt_2d_forward(Y, w, hw, hh);
+            int qw = hw / 2;
+            int qh = hh / 2;
+            for (int y = 0; y < hh; ++y) {
+                for (int x = 0; x < hw; ++x) {
+                    if (y >= qh || x >= qw) {
+                        size_t idx = static_cast<size_t>(y) * w + x;
+                        Y[idx] = Y[idx] * 0.72f + rng.next_signed() * 2.5f;
+                    }
+                }
+            }
+            haar_dwt_2d_inverse(Y, w, hw, hh);
+        }
+
+        // Scrub LH1, HL1, HH1 detail subbands
+        for (int y = 0; y < bh; ++y) {
+            for (int x = 0; x < bw; ++x) {
+                if (y >= hh || x >= hw) {
+                    size_t idx = static_cast<size_t>(y) * w + x;
+                    // Only jitter slightly; keep strong edges intact while disrupting low-amp spread spectrum
+                    Y[idx] = Y[idx] * dwt_atten + rng.next_signed() * dwt_jitter;
+                }
+            }
+        }
+        haar_dwt_2d_inverse(Y, w, bw, bh);
+    }
+
+    // 3c. Shifted 8x8 Block DCT mid/high-frequency quantization & perturbation
+    if (w >= 16 && h >= 16) {
+        static const Dct8x8 dct;
+        int ox = (level == WatermarkLevel::Strong) ? 5 : 3;
+        int oy = 3;
+        float q_step = (level == WatermarkLevel::Strong) ? 7.5f : 4.0f;
+        float dct_jitter = (level == WatermarkLevel::Strong) ? 3.2f : 1.6f;
+
+        float blk[8][8]{};
+        float coeff[8][8]{};
+        float rec[8][8]{};
+
+        for (int by = oy; by + 8 <= h; by += 8) {
+            for (int bx = ox; bx + 8 <= w; bx += 8) {
+                for (int i = 0; i < 8; ++i) {
+                    for (int j = 0; j < 8; ++j) {
+                        blk[i][j] = Y[static_cast<size_t>(by + i) * w + (bx + j)] - 128.0f;
+                    }
+                }
+                dct.forward(blk, coeff);
+                for (int u = 0; u < 8; ++u) {
+                    for (int v = 0; v < 8; ++v) {
+                        int freq = u + v;
+                        if (freq >= 2 && freq <= 10) {
+                            float val = coeff[u][v];
+                            float qv = std::round(val / q_step) * q_step;
+                            coeff[u][v] = qv + rng.next_signed() * dct_jitter;
+                        } else if (freq > 10) {
+                            coeff[u][v] *= (level == WatermarkLevel::Strong) ? 0.65f : 0.85f;
+                        }
+                    }
+                }
+                dct.inverse(coeff, rec);
+                for (int i = 0; i < 8; ++i) {
+                    for (int j = 0; j < 8; ++j) {
+                        Y[static_cast<size_t>(by + i) * w + (bx + j)] = rec[i][j] + 128.0f;
+                    }
+                }
+            }
+        }
+    }
+
+    // Convert YCbCr -> RGB
+    for (size_t i = 0; i < n; ++i) {
+        float yv = Y[i];
+        float cb = Cb[i] - 128.0f;
+        float cr = Cr[i] - 128.0f;
+        float r = yv + 1.402f * cr;
+        float g = yv - 0.344136f * cb - 0.714136f * cr;
+        float b = yv + 1.772f * cb;
+        img.pixels[i * 4 + 0] = clamp_u8_f(r);
+        img.pixels[i * 4 + 1] = clamp_u8_f(g);
+        img.pixels[i * 4 + 2] = clamp_u8_f(b);
+    }
+}
+
+void crop_top_left(ImageBuffer& img, int crop_x, int crop_y) {
+    if (crop_x <= 0 && crop_y <= 0) return;
+    if (crop_x >= img.width || crop_y >= img.height) return;
+    int nw = img.width - crop_x;
+    int nh = img.height - crop_y;
+    std::vector<uint8_t> out(static_cast<size_t>(nw) * static_cast<size_t>(nh) * 4);
+    for (int y = 0; y < nh; ++y) {
+        const uint8_t* src_row = img.pixels.data() +
+            (static_cast<size_t>(y + crop_y) * static_cast<size_t>(img.width) + static_cast<size_t>(crop_x)) * 4;
+        uint8_t* dst_row = out.data() + static_cast<size_t>(y) * static_cast<size_t>(nw) * 4;
+        std::memcpy(dst_row, src_row, static_cast<size_t>(nw) * 4);
+    }
+    img.width = nw;
+    img.height = nh;
+    img.pixels.swap(out);
+}
+
+ImageBuffer resize_bilinear(const ImageBuffer& src, int dst_w, int dst_h) {
+    ImageBuffer dst;
+    dst.width = dst_w;
+    dst.height = dst_h;
+    dst.has_alpha = src.has_alpha;
+    dst.pixels.resize(static_cast<size_t>(dst_w) * static_cast<size_t>(dst_h) * 4);
+
+    float sx_scale = static_cast<float>(src.width - 1) / std::max(1, dst_w - 1);
+    float sy_scale = static_cast<float>(src.height - 1) / std::max(1, dst_h - 1);
+
+    for (int y = 0; y < dst_h; ++y) {
+        float sy = y * sy_scale;
+        int y0 = static_cast<int>(sy);
+        int y1 = std::min(src.height - 1, y0 + 1);
+        float fy = sy - y0;
+
+        for (int x = 0; x < dst_w; ++x) {
+            float sx = x * sx_scale;
+            int x0 = static_cast<int>(sx);
+            int x1 = std::min(src.width - 1, x0 + 1);
+            float fx = sx - x0;
+
+            const uint8_t* p00 = src.pixels.data() + (static_cast<size_t>(y0) * src.width + x0) * 4;
+            const uint8_t* p10 = src.pixels.data() + (static_cast<size_t>(y0) * src.width + x1) * 4;
+            const uint8_t* p01 = src.pixels.data() + (static_cast<size_t>(y1) * src.width + x0) * 4;
+            const uint8_t* p11 = src.pixels.data() + (static_cast<size_t>(y1) * src.width + x1) * 4;
+            uint8_t* dp = dst.pixels.data() + (static_cast<size_t>(y) * dst_w + x) * 4;
+
+            for (int c = 0; c < 4; ++c) {
+                float top = p00[c] * (1.0f - fx) + p10[c] * fx;
+                float bot = p01[c] * (1.0f - fx) + p11[c] * fx;
+                dp[c] = clamp_u8_f(top * (1.0f - fy) + bot * fy);
+            }
+        }
+    }
+    return dst;
+}
+
+// Stage 4: Geometric grid desynchronization
+bool desync_geometry(ImageBuffer& img, WatermarkLevel level, bool allow_micro_crop) {
+    if (level == WatermarkLevel::Light || img.width < 64 || img.height < 64) {
+        return false;
+    }
+    if (level == WatermarkLevel::Standard) {
+        if (allow_micro_crop) {
+            crop_top_left(img, 1, 1);
+            return true;
+        }
+        return false;
+    }
+
+    // Strong: non-integer scale down (98.5%) -> restore size (minus 2px asymmetric crop if allowed) + subtle gamma shift
+    int orig_w = img.width;
+    int orig_h = img.height;
+    int mid_w = std::max(32, static_cast<int>(std::round(orig_w * 0.985)));
+    int mid_h = std::max(32, static_cast<int>(std::round(orig_h * 0.985)));
+    ImageBuffer down = resize_bilinear(img, mid_w, mid_h);
+    int target_w = allow_micro_crop ? (orig_w - 2) : orig_w;
+    int target_h = allow_micro_crop ? (orig_h - 2) : orig_h;
+    img = resize_bilinear(down, target_w, target_h);
+
+    // Subtle imperceptible gamma micro-shift (1.015) using LUT
+    std::array<uint8_t, 256> gamma_lut{};
+    for (int i = 0; i < 256; ++i) {
+        double norm = static_cast<double>(i) / 255.0;
+        gamma_lut[i] = clamp_u8_f(static_cast<float>(std::pow(norm, 1.015) * 255.0));
+    }
+    size_t n = img.pixel_count();
+    for (size_t i = 0; i < n; ++i) {
+        img.pixels[i * 4 + 0] = gamma_lut[img.pixels[i * 4 + 0]];
+        img.pixels[i * 4 + 1] = gamma_lut[img.pixels[i * 4 + 1]];
+        img.pixels[i * 4 + 2] = gamma_lut[img.pixels[i * 4 + 2]];
+    }
+    return true;
+}
+
+// Stage 5: In-memory JPEG DCT re-quantization pass
+bool jpeg_requantize_pass(ImageBuffer& img, int quality) {
+    bool saved_alpha = img.has_alpha;
+    std::vector<uint8_t> alpha_plane;
+    if (saved_alpha) {
+        alpha_plane.resize(img.pixel_count());
+        for (size_t i = 0; i < alpha_plane.size(); ++i) {
+            alpha_plane[i] = img.pixels[i * 4 + 3];
+        }
+    }
+
+    std::vector<uint8_t> jpg;
+    if (!encode_jpeg_bytes(img, quality, jpg, false)) {
+        return false;
+    }
+    ImageBuffer decoded;
+    if (!decode_image_bytes(jpg, decoded, nullptr)) {
+        return false;
+    }
+    if (decoded.width != img.width || decoded.height != img.height) {
+        return false;
+    }
+
+    if (saved_alpha) {
+        decoded.has_alpha = true;
+        for (size_t i = 0; i < alpha_plane.size(); ++i) {
+            decoded.pixels[i * 4 + 3] = alpha_plane[i];
+        }
+    }
+    img = std::move(decoded);
+    return true;
+}
+
+// Stage 6: Deterministic LSB bit-plane erasure (preserves 0 and 255 exact)
+void scrub_lsb(ImageBuffer& img, WatermarkLevel level, FastRng& rng) {
+    size_t n = img.pixel_count();
+    if (level == WatermarkLevel::Strong) {
+        for (size_t i = 0; i < n; ++i) {
+            for (int c = 0; c < 3; ++c) {
+                int v = img.pixels[i * 4 + c];
+                if (v >= 254) {
+                    v = 255;
+                } else if (v <= 2) {
+                    v = 0;
+                } else {
+                    // Add tiny quantized dither before rounding to multiple of 4 to eliminate 3rd-bit residual correlation
+                    int jitter = (rng.next_u64() & 1ULL) ? 1 : -1;
+                    if (v > 6 && v < 248 && ((rng.next_u64() & 3ULL) == 0)) {
+                        v += jitter;
+                    }
+                    v = ((v + 2) / 4) * 4;
+                    if (v > 252) v = 252;
+                    if (v < 0) v = 0;
+                }
+                img.pixels[i * 4 + c] = static_cast<uint8_t>(v);
+            }
+        }
+        return;
+    }
+
+    for (size_t i = 0; i < n; ++i) {
+        for (int c = 0; c < 3; ++c) {
+            int v = img.pixels[i * 4 + c];
+            if (v >= 254) {
+                v = 255;
+            } else {
+                v = ((v + 2) / 4) * 4;
+                if (v > 252) v = 252;
+            }
+            img.pixels[i * 4 + c] = static_cast<uint8_t>(v);
+        }
+    }
+}
+
+bool read_file_bytes(const std::wstring& path, std::vector<uint8_t>& out) {
+    FILE* fp = _wfopen(path.c_str(), L"rb");
+    if (!fp) return false;
+    std::fseek(fp, 0, SEEK_END);
+    long sz = std::ftell(fp);
+    std::fseek(fp, 0, SEEK_SET);
+    if (sz <= 0) {
+        std::fclose(fp);
+        return false;
+    }
+    out.resize(static_cast<size_t>(sz));
+    size_t n = std::fread(out.data(), 1, static_cast<size_t>(sz), fp);
+    std::fclose(fp);
+    out.resize(n);
+    return !out.empty();
+}
+
+bool write_file_bytes_atomic(const std::wstring& path, const std::vector<uint8_t>& data) {
+    std::wstring tmp = path + L".privacy_tmp";
+    FILE* fp = _wfopen(tmp.c_str(), L"wb");
+    if (!fp) return false;
+    size_t written = data.empty() ? 0 : std::fwrite(data.data(), 1, data.size(), fp);
+    std::fclose(fp);
+    if (written != data.size()) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
+    if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
+    return true;
+}
+
+std::string format_from_extension(const std::wstring& path) {
+    size_t dot = path.find_last_of(L'.');
+    if (dot == std::wstring::npos) return "PNG";
+    std::wstring ext = path.substr(dot + 1);
+    for (wchar_t& ch : ext) {
+        ch = static_cast<wchar_t>(towlower(ch));
+    }
+    if (ext == L"jpg" || ext == L"jpeg") return "JPEG";
+    if (ext == L"bmp") return "BMP";
+    if (ext == L"webp") return "WEBP";
+    if (ext == L"png") return "PNG";
+    return "PNG";
+}
+
+} // namespace
+
+bool purify_image(ImageBuffer& img, const PurifyOptions& opts, PurifyStats* stats) {
+    if (img.empty()) return false;
+    PurifyStats st;
+    st.orig_width = img.width;
+    st.orig_height = img.height;
+
+    if (!opts.remove_watermark || opts.level == WatermarkLevel::MetadataOnly) {
+        st.final_width = img.width;
+        st.final_height = img.height;
+        if (stats) *stats = st;
+        return true;
+    }
+
+    FastRng rng;
+
+    // Stage 1: Alpha Sanitization
+    st.alpha_flattened = sanitize_alpha(img);
+
+    // Stage 2: Range-Gated Selective Median + Edge-Preserving Bilateral Filter
+    remove_spatial_screen_watermark(img, opts.level, &st);
+
+    // Stage 3: Frequency-Domain Scrubbing (Standard & Strong)
+    if (opts.level == WatermarkLevel::Standard || opts.level == WatermarkLevel::Strong) {
+        scrub_frequency_domain(img, opts.level, rng);
+        st.frequency_scrubbed = true;
+    }
+
+    // Stage 4: Geometric Grid Desynchronization
+    st.geometry_desynced = desync_geometry(img, opts.level, opts.allow_micro_crop);
+
+    // Stage 5: In-Memory JPEG DCT Re-Quantization
+    if (opts.level == WatermarkLevel::Standard) {
+        st.jpeg_requantized = jpeg_requantize_pass(img, 92);
+    } else if (opts.level == WatermarkLevel::Strong) {
+        st.jpeg_requantized = jpeg_requantize_pass(img, 84);
+    }
+
+    // Stage 6: Deterministic LSB Bit-Plane Erasure
+    scrub_lsb(img, opts.level, rng);
+    st.lsb_scrubbed = true;
+
+    st.final_width = img.width;
+    st.final_height = img.height;
+    if (stats) *stats = st;
+    return true;
+}
+
+bool purify_file(const std::wstring& input_path,
+                 const std::wstring& output_path,
+                 const PrivacyConfig& cfg,
+                 PurifyResult& result) {
+    result = PurifyResult{};
+
+    std::vector<uint8_t> in_bytes;
+    if (!read_file_bytes(input_path, in_bytes)) {
+        result.error = "Failed to read input file";
+        return false;
+    }
+    result.input_bytes = in_bytes.size();
+
+    std::string fmt = detect_image_format(in_bytes);
+    if (fmt == "UNKNOWN") {
+        fmt = format_from_extension(input_path);
+    }
+    result.format = fmt;
+    result.metadata = inspect_image_metadata(in_bytes);
+
+    bool do_watermark = cfg.remove_watermark && (cfg.watermark_level != WatermarkLevel::MetadataOnly);
+    bool do_metadata = cfg.strip_metadata;
+
+    if (!do_watermark && !do_metadata) {
+        if (!write_file_bytes_atomic(output_path, in_bytes)) {
+            result.error = "Failed to write output file";
+            return false;
+        }
+        result.output_bytes = in_bytes.size();
+        result.success = true;
+        return true;
+    }
+
+    // Lossless metadata-only path
+    if (!do_watermark) {
+        std::vector<uint8_t> stripped;
+        if (strip_metadata_auto(in_bytes, stripped, &result.metadata)) {
+            if (!write_file_bytes_atomic(output_path, stripped)) {
+                result.error = "Failed to write stripped file";
+                return false;
+            }
+            result.output_bytes = stripped.size();
+            result.success = true;
+            return true;
+        }
+        // Fallback: GDI+ decode + clean PNG/JPEG re-encode (for GIF/TIFF)
+        ImageBuffer img;
+        if (!decode_image_bytes(in_bytes, img, nullptr)) {
+            result.error = "Unsupported or corrupted image format";
+            return false;
+        }
+        std::vector<uint8_t> out_bytes;
+        std::string out_fmt = format_from_extension(output_path);
+        bool ok = (out_fmt == "JPEG") ? encode_jpeg_bytes(img, 95, out_bytes, true)
+                : (out_fmt == "BMP")  ? encode_bmp_bytes(img, out_bytes)
+                                      : encode_png_bytes(img, out_bytes, true);
+        if (!ok || !write_file_bytes_atomic(output_path, out_bytes)) {
+            result.error = "Failed to encode/write cleaned file";
+            return false;
+        }
+        result.output_bytes = out_bytes.size();
+        result.success = true;
+        return true;
+    }
+
+    // WebP: GDI+ on standard Windows does not include a WebP decoder/encoder;
+    // strip RIFF EXIF/XMP/ICCP chunks losslessly and report cleanly.
+    if (fmt == "WEBP") {
+        ImageBuffer probe;
+        if (!decode_image_bytes(in_bytes, probe, nullptr)) {
+            std::vector<uint8_t> stripped;
+            if (strip_webp_metadata(in_bytes, stripped, &result.metadata) &&
+                write_file_bytes_atomic(output_path, stripped)) {
+                result.output_bytes = stripped.size();
+                result.success = true;
+                return true;
+            }
+            result.error = "Failed to strip WebP metadata";
+            return false;
+        }
+    }
+
+    ImageBuffer img;
+    if (!decode_image_bytes(in_bytes, img, nullptr)) {
+        result.error = "Failed to decode image pixels";
+        return false;
+    }
+
+    PurifyOptions opts;
+    opts.strip_metadata = cfg.strip_metadata;
+    opts.remove_watermark = cfg.remove_watermark;
+    opts.level = cfg.watermark_level;
+    opts.allow_micro_crop = cfg.allow_micro_crop;
+
+    if (!purify_image(img, opts, &result.stats)) {
+        result.error = "Failed during image purification";
+        return false;
+    }
+
+    std::string out_fmt = format_from_extension(output_path);
+    if (out_fmt == "PNG" && fmt == "JPEG") out_fmt = "JPEG";
+    if (out_fmt == "PNG" && fmt == "BMP") out_fmt = "BMP";
+
+    std::vector<uint8_t> out_bytes;
+    bool encoded = false;
+    if (out_fmt == "JPEG") {
+        encoded = encode_jpeg_bytes(img, 95, out_bytes, cfg.strip_metadata);
+    } else if (out_fmt == "BMP") {
+        encoded = encode_bmp_bytes(img, out_bytes);
+    } else {
+        encoded = encode_png_bytes(img, out_bytes, cfg.strip_metadata);
+    }
+
+    if (!encoded || !write_file_bytes_atomic(output_path, out_bytes)) {
+        result.error = "Failed to encode or write output file";
+        return false;
+    }
+
+    result.output_bytes = out_bytes.size();
+    result.success = true;
+    return true;
+}
+
+StegoIndicators analyze_stego_indicators(const ImageBuffer& img) {
+    StegoIndicators ind;
+    if (img.empty()) return ind;
+
+    size_t n = img.pixel_count();
+    size_t bit0_ones = 0;
+    size_t flat_pairs = 0;
+    size_t flat_bit0_diff = 0;
+
+    for (size_t i = 0; i < n; ++i) {
+        uint8_t r = img.pixels[i * 4 + 0];
+        uint8_t g = img.pixels[i * 4 + 1];
+        uint8_t b = img.pixels[i * 4 + 2];
+        uint8_t a = img.pixels[i * 4 + 3];
+        if (a >= 252 && a <= 254) {
+            ++ind.near_opaque_alpha_pixels;
+        }
+        bit0_ones += (r & 1U) + (g & 1U) + (b & 1U);
+    }
+
+    for (int y = 0; y < img.height; ++y) {
+        for (int x = 0; x + 1 < img.width; ++x) {
+            size_t i0 = (static_cast<size_t>(y) * img.width + x) * 4;
+            size_t i1 = i0 + 4;
+            for (int c = 0; c < 3; ++c) {
+                int v0 = img.pixels[i0 + c];
+                int v1 = img.pixels[i1 + c];
+                // Adjacent pixels in smooth/flat areas having diff == 1 (classic LSB embedding signature)
+                if (std::abs(v0 - v1) <= 1 && v0 != 0 && v0 != 255) {
+                    ++flat_pairs;
+                    if ((v0 & 1) != (v1 & 1)) {
+                        ++flat_bit0_diff;
+                    }
+                }
+            }
+        }
+    }
+
+    double total_bits = static_cast<double>(n) * 3.0;
+    double p1 = static_cast<double>(bit0_ones) / total_bits;
+    double p0 = 1.0 - p1;
+    double H = 0.0;
+    if (p1 > 1e-9 && p1 < 1.0 - 1e-9) {
+        H = -(p1 * std::log2(p1) + p0 * std::log2(p0));
+    }
+    ind.lsb_bit0_entropy = H;
+    ind.lsb_flat_flip_ratio = (flat_pairs > 0) ? (static_cast<double>(flat_bit0_diff) / static_cast<double>(flat_pairs)) : 0.0;
+    ind.suspicious_alpha_stego = (ind.near_opaque_alpha_pixels > 16);
+    ind.suspicious_lsb = (ind.lsb_bit0_entropy > 0.96 && ind.lsb_flat_flip_ratio > 0.35);
+    return ind;
+}
+
+} // namespace qqss
