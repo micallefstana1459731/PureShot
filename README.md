@@ -1,6 +1,9 @@
 <div align="center">
 
-# PureShot
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/logo-wordmark-dark.svg">
+  <img src="assets/logo-wordmark.svg" alt="PureShot" width="360">
+</picture>
 
 **Windows 零依赖隐私净化截图工具 — 自动去除隐写水印、屏幕暗水印、频域盲水印与图片元数据**
 

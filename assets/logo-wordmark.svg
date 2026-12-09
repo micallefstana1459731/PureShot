@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 440 128" width="440" height="128">
+  <title>PureShot</title>
+  <g transform="translate(4,4)">
+  <path d="M60 6 L104 22 V58 C104 86 85 106 60 116 C35 106 16 86 16 58 V22 Z" fill="#14B8A6" stroke="#0F766E" stroke-width="4" stroke-linejoin="round"/>
+  <path d="M36 46 V36 H46 M74 36 H84 V46 M36 70 V80 H46 M84 70 V80 H74" fill="none" stroke="#FFFFFF" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M60 44 Q62 56 74 58 Q62 60 60 72 Q58 60 46 58 Q58 56 60 44 Z" fill="#FFFFFF"/>
+  </g>
+  <text x="140" y="86" font-family="Segoe UI, Arial, sans-serif" font-size="64" font-weight="500" fill="#0F172A">Pure<tspan fill="#0D9488">Shot</tspan></text>
+</svg>
