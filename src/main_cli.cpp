@@ -18,17 +18,18 @@ namespace {
 
 void print_usage() {
     std::printf(
-        "QQScreenShotClean v1.0 - Screenshot Metadata & Steganographic Watermark Purifier\n"
+        "PureShotClean v1.1 - Screenshot Metadata & Steganographic Watermark Purifier\n"
         "Usage:\n"
-        "  QQScreenShotClean --clean <input> [output] [options]\n"
-        "  QQScreenShotClean --inspect <input>\n"
-        "  QQScreenShotClean --batch <dir> [options]\n"
+        "  PureShotClean --clean <input> [output] [options]\n"
+        "  PureShotClean --inspect <input>\n"
+        "  PureShotClean --batch <dir> [options]\n"
         "\n"
         "Options:\n"
         "  --level=metadata|light|standard|strong   Purification intensity (default: standard)\n"
         "  --no-metadata                            Skip metadata stripping\n"
         "  --no-watermark                           Skip watermark/steganography removal\n"
         "  --no-crop                                Strictly preserve original width x height\n"
+        "  --strip-color-profile                    Also remove sRGB/gAMA/ICC colour data in metadata mode\n"
         "  --recursive                              Recurse into subdirectories during --batch\n"
         "  --verify                                 Inspect output after cleaning to confirm 0 metadata\n"
         "  --config=<path>                          Load defaults from config.ini\n"
@@ -94,7 +95,8 @@ bool is_supported_image_name(const std::wstring& name) {
     if (dot == std::wstring::npos) return false;
     std::wstring ext = name.substr(dot);
     for (wchar_t& ch : ext) ch = static_cast<wchar_t>(towlower(ch));
-    return ext == L".png" || ext == L".jpg" || ext == L".jpeg" || ext == L".bmp" || ext == L".webp";
+    return ext == L".png" || ext == L".jpg" || ext == L".jpeg" || ext == L".bmp" || ext == L".webp" ||
+           ext == L".tif" || ext == L".tiff";
 }
 
 void collect_images_in_dir(const std::wstring& dir, bool recursive, std::vector<std::wstring>& out) {
@@ -140,6 +142,7 @@ int main() {
     bool no_meta = false;
     bool no_wm = false;
     bool no_crop = false;
+    bool strip_color = false;
     bool recursive = false;
     bool verify = false;
     std::string level_str = "standard";
@@ -152,7 +155,7 @@ int main() {
             CoUninitialize();
             return 0;
         } else if (a == L"--version" || a == L"-v") {
-            std::printf("QQScreenShotClean 1.0.0\n");
+            std::printf("PureShotClean 1.1.0\n");
             LocalFree(argv);
             CoUninitialize();
             return 0;
@@ -171,6 +174,8 @@ int main() {
             no_wm = true;
         } else if (a == L"--no-crop") {
             no_crop = true;
+        } else if (a == L"--strip-color-profile") {
+            strip_color = true;
         } else if (a == L"--recursive") {
             recursive = true;
         } else if (a == L"--verify") {
@@ -190,6 +195,7 @@ int main() {
     if (no_meta) cfg.strip_metadata = false;
     if (no_wm) cfg.remove_watermark = false;
     if (no_crop) cfg.allow_micro_crop = false;
+    if (strip_color) cfg.keep_color_profile = false;
 
     int exit_code = 0;
     if (mode == Mode::Inspect) {
@@ -211,20 +217,30 @@ int main() {
                 std::fprintf(stderr, "Error: %s\n", res.error.c_str());
                 exit_code = 2;
             } else {
-                std::printf("Cleaned [%s] (%s): %zuB -> %zuB | stripped %zu metadata items (%zuB meta, %zuB trailing)\n",
+                std::printf("Cleaned [%s] (%s -> %s): %zuB -> %zuB | stripped %zu metadata items (%zuB meta, %zuB trailing)\n",
                             qqss::watermark_level_to_string(cfg.watermark_level).c_str(),
-                            res.format.c_str(),
+                            res.format.c_str(), res.output_format.c_str(),
                             res.input_bytes, res.output_bytes,
                             res.metadata.stripped_items.size(),
                             res.metadata.metadata_bytes_removed,
                             res.metadata.trailing_bytes_removed);
+                if (res.watermark_skipped) {
+                    std::printf("Note: %s pixels cannot be re-encoded here; only metadata was removed (pixels untouched).\n",
+                                res.format.c_str());
+                }
+                if (!res.metadata.kept_color_items.empty() && res.output_format == res.format &&
+                    (!cfg.remove_watermark || cfg.watermark_level == qqss::WatermarkLevel::MetadataOnly || res.watermark_skipped)) {
+                    std::printf("Kept colour-only data (KeepColorProfile=1):");
+                    for (const auto& k : res.metadata.kept_color_items) std::printf(" %s", k.c_str());
+                    std::printf("\n");
+                }
                 if (verify) {
                     std::vector<uint8_t> out_bytes;
                     if (!read_bytes_for_inspect(out_path, out_bytes)) {
                         std::fprintf(stderr, "Verify error: cannot read output\n");
                         exit_code = 3;
                     } else {
-                        auto post = qqss::inspect_image_metadata(out_bytes);
+                        auto post = qqss::inspect_image_metadata(out_bytes, cfg.keep_color_profile);
                         if (post.had_metadata()) {
                             std::fprintf(stderr, "Verify FAILED: output still contains metadata!\n");
                             exit_code = 3;

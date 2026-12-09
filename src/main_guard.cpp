@@ -19,7 +19,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
 
     std::wstring bin_dir = qqss::get_executable_dir();
     std::wstring config_path = bin_dir + L"\\config.ini";
-    std::wstring log_path = bin_dir + L"\\privacy_guard.log";
+    // Falls back to %LOCALAPPDATA%\PureShot when the install directory is read-only (e.g. Program Files).
+    std::wstring log_path = qqss::resolve_writable_path(bin_dir, L"privacy_guard.log");
     qqss::set_log_file_path(log_path);
 
     int argc = 0;
@@ -57,22 +58,22 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         }
         std::wstring msg = L"已完成图片隐私净化（去除隐写水印与元数据）：\n成功: " +
                            std::to_wstring(ok) + L" 个\n失败: " + std::to_wstring(fail) + L" 个";
-        MessageBoxW(nullptr, msg.c_str(), L"QQScreenShot 隐私保护", MB_OK | MB_ICONINFORMATION);
+        MessageBoxW(nullptr, msg.c_str(), L"PureShot 隐私保护", MB_OK | MB_ICONINFORMATION);
         CoUninitialize();
         return fail == 0 ? 0 : 1;
     }
 
-    HANDLE mutex = CreateMutexW(nullptr, TRUE, L"Local\\QQScreenShotGuard_SingleInstance");
+    HANDLE mutex = CreateMutexW(nullptr, TRUE, L"Local\\PureShotGuard_SingleInstance");
     if (mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
         CloseHandle(mutex);
         CoUninitialize();
         return 0;
     }
 
-    qqss::log_info("QQScreenShotGuard starting...");
+    qqss::log_info("PureShotGuard starting...");
     qqss::TrayApp app(bin_dir, config_path, guard_only);
     int rc = app.run();
-    qqss::log_info("QQScreenShotGuard exiting cleanly.");
+    qqss::log_info("PureShotGuard exiting cleanly.");
 
     if (mutex) CloseHandle(mutex);
     CoUninitialize();

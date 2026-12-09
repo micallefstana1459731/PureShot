@@ -6,10 +6,10 @@ set "BaseDir=%~dp0"
 if "%BaseDir:~-1%"=="\" set "BaseDir=%BaseDir:~0,-1%"
 set "BinDir=%BaseDir%\Bin"
 set "QQExe=%BinDir%\QQScreenShot.exe"
-set "GuardExe=%BinDir%\QQScreenShotGuard.exe"
+set "GuardExe=%BinDir%\PureShotGuard.exe"
 
 echo ==================================================
-echo   QQScreenShot 隐私保护版 初始化工具
+echo   PureShot 隐私保护版 初始化工具
 echo ==================================================
 
 if not exist "%QQExe%" (
@@ -24,7 +24,7 @@ if not exist "%QQExe%" (
 
 if not exist "%GuardExe%" (
     if exist "%BaseDir%\..\build.bat" (
-        echo [提示] 未检测到 Bin\QQScreenShotGuard.exe，尝试本地编译...
+        echo [提示] 未检测到 Bin\PureShotGuard.exe，尝试本地编译...
         call "%BaseDir%\..\build.bat"
     )
 )

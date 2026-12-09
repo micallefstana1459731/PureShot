@@ -10,7 +10,9 @@
 #include <windows.h>
 #include <shellapi.h>
 
+#include <atomic>
 #include <string>
+#include <thread>
 
 namespace qqss {
 
@@ -50,6 +52,8 @@ private:
     ClipboardGuard clipboard_guard_;
     FolderWatcher folder_watcher_;
     HANDLE qq_process_ = nullptr;
+    std::thread manual_worker_;
+    std::atomic<bool> manual_busy_{false};
 };
 
 } // namespace qqss

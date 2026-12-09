@@ -9,11 +9,12 @@
 
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <functional>
-#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace qqss {
@@ -32,12 +33,6 @@ public:
     uint64_t cleaned_count() const { return cleaned_count_.load(); }
 
 private:
-    struct FileStamp {
-        uint64_t size = 0;
-        uint64_t mtime = 0;
-        ULONGLONG tick = 0;
-    };
-
     struct DirWatchSlot {
         std::wstring dir;
         HANDLE hdir = INVALID_HANDLE_VALUE;
@@ -51,6 +46,15 @@ private:
     void process_candidate(const std::wstring& full_path);
     bool should_watch_filename(const std::wstring& filename, const std::vector<std::wstring>& patterns) const;
 
+    // Content hashes of files this watcher already produced. A file whose bytes match is our own output
+    // (or an untouched copy of it) and is never purified again, so screenshots are not re-filtered and
+    // re-cropped every time an editor, sync client or indexer touches them. Persisted across restarts;
+    // only 64-bit hashes are stored, never paths.
+    bool is_known_output(uint64_t hash);
+    void remember_output(uint64_t hash);
+    void load_known_outputs();
+    void save_known_outputs_locked();
+
     std::atomic<bool> running_{false};
     std::atomic<uint64_t> cleaned_count_{0};
     HANDLE stop_event_ = nullptr;
@@ -59,7 +63,10 @@ private:
     std::mutex mu_;
     PrivacyConfig cfg_;
     NotifyCallback notify_cb_;
-    std::map<std::wstring, FileStamp> seen_files_;
+    std::unordered_set<uint64_t> known_outputs_;
+    std::deque<uint64_t> known_order_;
+    std::wstring known_store_path_;
+    bool known_loaded_ = false;
 };
 
 } // namespace qqss
