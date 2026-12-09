@@ -3,9 +3,13 @@ name: Build and Verify Privacy Purifier
 on:
   push:
     branches: [ main ]
+    tags: [ 'v*' ]
   pull_request:
     branches: [ main ]
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build-and-test:
@@ -21,7 +25,7 @@ jobs:
           update: false
           install: mingw-w64-ucrt-x86_64-gcc
 
-      - name: Build QQScreenShotGuard and QQScreenShotClean
+      - name: Build PureShotGuard, PureShotClean and unit tests
         shell: pwsh
         run: |
           $env:PATH = "C:\msys64\ucrt64\bin;" + $env:PATH
@@ -35,13 +39,47 @@ jobs:
       - name: Install Python test dependencies
         run: python -m pip install --upgrade pip pillow numpy opencv-python-headless
 
-      - name: Run adversarial purifier verification suite
+      - name: Run adversarial purifier verification suite (includes C++ unit tests)
         run: python .\tests\verify_purifier.py
+
+      - name: Run guard end-to-end checks (clipboard policy, stale-write guard, folder watcher, MOTW)
+        run: python .\tests\verify_guard.py
+
+      - name: Package release bundle
+        shell: pwsh
+        run: |
+          # Mirror the repository layout so Init.bat and scripts\DownloadBinaries.ps1 find each other.
+          $bundle = "dist\PureShot"
+          New-Item -ItemType Directory -Force -Path "$bundle\QQScreenShot\Bin", "$bundle\scripts" | Out-Null
+          Copy-Item QQScreenShot\Bin\PureShotGuard.exe, QQScreenShot\Bin\PureShotClean.exe, QQScreenShot\Bin\config.ini "$bundle\QQScreenShot\Bin\"
+          Copy-Item QQScreenShot\Init.bat, "QQScreenShot\使用说明.md" "$bundle\QQScreenShot\"
+          Copy-Item scripts\DownloadBinaries.ps1 "$bundle\scripts\"
+          Copy-Item LICENSE, README.md "$bundle\"
+          Compress-Archive -Path "$bundle\*" -DestinationPath dist\PureShot-windows-x64.zip -Force
 
       - name: Upload built executables
         uses: actions/upload-artifact@v4
         with:
-          name: QQScreenShot-Privacy-Tools
-          path: |
-            QQScreenShot/Bin/QQScreenShotGuard.exe
-            QQScreenShot/Bin/QQScreenShotClean.exe
+          name: PureShot-windows-x64
+          path: dist/PureShot-windows-x64.zip
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build-and-test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: PureShot-windows-x64
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" PureShot-windows-x64.zip \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "PureShot ${GITHUB_REF_NAME}" \
+            --generate-notes

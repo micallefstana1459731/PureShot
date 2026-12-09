@@ -112,6 +112,7 @@ TrayApp::TrayApp(std::wstring bin_dir, std::wstring config_path, bool guard_only
     : bin_dir_(std::move(bin_dir)), config_path_(std::move(config_path)), guard_only_(guard_only) {}
 
 TrayApp::~TrayApp() {
+    if (manual_worker_.joinable()) manual_worker_.join();
     clipboard_guard_.stop();
     folder_watcher_.stop();
     remove_tray_icon();
@@ -148,6 +149,9 @@ LRESULT TrayApp::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
         case WM_CLIPBOARDUPDATE:
             clipboard_guard_.on_clipboard_update();
             return 0;
+        case WM_CLIPBOARD_PURIFIED:
+            clipboard_guard_.on_purify_result(lp);
+            return 0;
         case WM_TRAY_CALLBACK:
             if (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) {
                 show_context_menu();
@@ -160,7 +164,7 @@ LRESULT TrayApp::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
         case WM_POST_BALLOON: {
             auto* text_ptr = reinterpret_cast<std::wstring*>(lp);
             if (text_ptr) {
-                show_balloon(L"QQScreenShot 隐私保护", *text_ptr);
+                show_balloon(L"PureShot 隐私保护", *text_ptr);
                 delete text_ptr;
             }
             return 0;
@@ -198,8 +202,8 @@ void TrayApp::add_tray_icon() {
     nid_.uCallbackMessage = WM_TRAY_CALLBACK;
     nid_.hIcon = cfg_.enabled ? icon_active_ : icon_paused_;
     std::wstring tip = cfg_.enabled
-        ? (L"QQScreenShot 隐私保护 [运行中: " + utf8_to_wide(watermark_level_to_string(cfg_.watermark_level)) + L"]")
-        : L"QQScreenShot 隐私保护 [已暂停]";
+        ? (L"PureShot 隐私保护 [运行中: " + utf8_to_wide(watermark_level_to_string(cfg_.watermark_level)) + L"]")
+        : L"PureShot 隐私保护 [已暂停]";
     wcsncpy_s(nid_.szTip, tip.c_str(), _TRUNCATE);
     Shell_NotifyIconW(NIM_ADD, &nid_);
 }
@@ -208,8 +212,8 @@ void TrayApp::update_tray_icon() {
     nid_.uFlags = NIF_ICON | NIF_TIP;
     nid_.hIcon = cfg_.enabled ? icon_active_ : icon_paused_;
     std::wstring tip = cfg_.enabled
-        ? (L"QQScreenShot 隐私保护 [运行中: " + utf8_to_wide(watermark_level_to_string(cfg_.watermark_level)) + L"]")
-        : L"QQScreenShot 隐私保护 [已暂停]";
+        ? (L"PureShot 隐私保护 [运行中: " + utf8_to_wide(watermark_level_to_string(cfg_.watermark_level)) + L"]")
+        : L"PureShot 隐私保护 [已暂停]";
     wcsncpy_s(nid_.szTip, tip.c_str(), _TRUNCATE);
     Shell_NotifyIconW(NIM_MODIFY, &nid_);
 }
@@ -348,7 +352,7 @@ void TrayApp::handle_menu_command(UINT id) {
             if (!launch_qqscreenshot(bin_dir_, cfg_.auto_compat_mode, &qq_process_)) {
                 MessageBoxW(hwnd_,
                             L"未找到 Bin\\QQScreenShot.exe。\n请先运行 scripts\\DownloadBinaries.ps1 下载原版二进制文件，或将 QQScreenShot.exe 放入 Bin 目录。",
-                            L"QQScreenShot 隐私保护", MB_OK | MB_ICONINFORMATION);
+                            L"PureShot 隐私保护", MB_OK | MB_ICONINFORMATION);
             }
             break;
         case IDM_OPEN_CONFIG:
@@ -394,20 +398,32 @@ void TrayApp::manual_clean_dialog() {
         }
     }
 
-    int ok_count = 0;
-    int fail_count = 0;
-    for (const auto& f : files) {
-        PurifyResult res;
-        if (purify_file(f, f, cfg_, res)) {
-            ++ok_count;
-        } else {
-            ++fail_count;
-        }
+    if (manual_busy_.exchange(true)) {
+        show_balloon(L"PureShot 隐私保护", L"上一批手动净化仍在进行中，请稍候。");
+        return;
     }
+    if (manual_worker_.joinable()) manual_worker_.join();
 
-    std::wstring summary = L"手动净化完成：成功 " + std::to_wstring(ok_count) + L" 个";
-    if (fail_count > 0) summary += L"，失败 " + std::to_wstring(fail_count) + L" 个";
-    show_balloon(L"QQScreenShot 隐私保护", summary);
+    // Run on a worker so the tray stays responsive while large batches are processed.
+    PrivacyConfig cfg = cfg_;
+    HWND hwnd = hwnd_;
+    manual_worker_ = std::thread([this, files, cfg, hwnd]() {
+        int ok_count = 0;
+        int fail_count = 0;
+        for (const auto& f : files) {
+            PurifyResult res;
+            if (purify_file(f, f, cfg, res)) {
+                ++ok_count;
+            } else {
+                ++fail_count;
+                log_warn("Manual clean failed for " + wide_to_utf8(file_name_of(f)) + ": " + res.error);
+            }
+        }
+        std::wstring summary = L"手动净化完成：成功 " + std::to_wstring(ok_count) + L" 个";
+        if (fail_count > 0) summary += L"，失败 " + std::to_wstring(fail_count) + L" 个";
+        PostMessageW(hwnd, WM_POST_BALLOON, 0, reinterpret_cast<LPARAM>(new std::wstring(summary)));
+        manual_busy_.store(false);
+    });
 }
 
 int TrayApp::run() {
@@ -420,10 +436,10 @@ int TrayApp::run() {
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = TrayApp::wnd_proc;
     wc.hInstance = GetModuleHandleW(nullptr);
-    wc.lpszClassName = L"QQScreenShotGuardWindowClass";
+    wc.lpszClassName = L"PureShotGuardWindowClass";
     RegisterClassExW(&wc);
 
-    hwnd_ = CreateWindowExW(0, wc.lpszClassName, L"QQScreenShotGuard",
+    hwnd_ = CreateWindowExW(0, wc.lpszClassName, L"PureShotGuard",
                             WS_OVERLAPPEDWINDOW, 0, 0, 0, 0, nullptr, nullptr, wc.hInstance, this);
     if (!hwnd_) {
         log_error("CreateWindowExW failed.");

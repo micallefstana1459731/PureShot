@@ -176,10 +176,15 @@ bool decode_image_bytes(const std::vector<uint8_t>& bytes, ImageBuffer& out, std
         return false;
     }
 
-    std::unique_ptr<Gdiplus::Bitmap> bmp(Gdiplus::Bitmap::FromStream(stream, FALSE));
     bool ok = false;
-    if (bmp && bmp->GetLastStatus() == Gdiplus::Ok) {
-        ok = bitmap_to_image_buffer(*bmp, out);
+    for (BOOL color_managed : {TRUE, FALSE}) {
+        LARGE_INTEGER zero{};
+        stream->Seek(zero, STREAM_SEEK_SET, nullptr);
+        std::unique_ptr<Gdiplus::Bitmap> bmp(Gdiplus::Bitmap::FromStream(stream, color_managed));
+        if (bmp && bmp->GetLastStatus() == Gdiplus::Ok && bitmap_to_image_buffer(*bmp, out)) {
+            ok = true;
+            break;
+        }
     }
     stream->Release();
     return ok;
@@ -297,6 +302,32 @@ bool encode_bmp_bytes(const ImageBuffer& img, std::vector<uint8_t>& out) {
         }
     }
     return true;
+}
+
+bool encode_tiff_bytes(const ImageBuffer& img, std::vector<uint8_t>& out) {
+    CLSID clsid{};
+    if (!get_encoder_clsid(L"image/tiff", &clsid)) return false;
+
+    auto bmp = image_buffer_to_bitmap(img, img.has_alpha);
+    if (!bmp) return false;
+
+    ULONG compression = Gdiplus::EncoderValueCompressionLZW;
+    Gdiplus::EncoderParameters params{};
+    params.Count = 1;
+    params.Parameter[0].Guid = Gdiplus::EncoderCompression;
+    params.Parameter[0].Type = Gdiplus::EncoderParameterValueTypeLong;
+    params.Parameter[0].NumberOfValues = 1;
+    params.Parameter[0].Value = &compression;
+
+    IStream* stream = nullptr;
+    if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &stream)) || !stream) return false;
+    bool saved = (bmp->Save(stream, &clsid, &params) == Gdiplus::Ok);
+    if (saved) {
+        HGLOBAL hg = nullptr;
+        saved = SUCCEEDED(GetHGlobalFromStream(stream, &hg)) && hg && read_hglobal_bytes(hg, out);
+    }
+    stream->Release();
+    return saved && !out.empty();
 }
 
 bool dib_to_image_buffer(const void* dib_ptr, size_t dib_size, ImageBuffer& out) {

@@ -15,8 +15,8 @@ from PIL import Image, ImageDraw, ImageFont
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BIN_DIR = REPO_ROOT / "QQScreenShot" / "Bin"
-CLI_EXE = BIN_DIR / "QQScreenShotClean.exe"
-GUARD_EXE = BIN_DIR / "QQScreenShotGuard.exe"
+CLI_EXE = BIN_DIR / "PureShotClean.exe"
+GUARD_EXE = BIN_DIR / "PureShotGuard.exe"
 CONFIG_INI = BIN_DIR / "config.ini"
 
 
@@ -200,13 +200,21 @@ def test_metadata_and_eof_stripping(tmp: Path):
     evil_png = tmp / "evil.png"
     evil_png.write_bytes(png_bytes[:iend_pos] + inject + png_bytes[iend_pos:] + b"SECRET_EOF_PAYLOAD_128B" * 6)
 
+    core = ("IHDR", "PLTE", "tRNS", "IDAT", "IEND")
+    color = ("sRGB", "gAMA", "cHRM", "cICP", "iCCP")
     for lvl in ["metadata", "light", "standard", "strong"]:
         out_png = tmp / f"clean_{lvl}.png"
         run_cli(["--clean", evil_png, out_png, f"--level={lvl}", "--verify"])
         chunks, trailing = inspect_png_chunks(out_png.read_bytes())
         assert trailing == 0, f"PNG trailing bytes remain in {lvl}: {trailing}"
-        bad = [c for c in chunks if c not in ("IHDR", "PLTE", "tRNS", "IDAT", "IEND")]
+        # metadata mode keeps colour-only chunks by default (KeepColorProfile=1); re-encoded output has none
+        allowed = core + color if lvl == "metadata" else core
+        bad = [c for c in chunks if c not in allowed]
         assert not bad, f"PNG ancillary chunks remain in {lvl}: {bad}"
+    out_png = tmp / "clean_metadata_nocolor.png"
+    run_cli(["--clean", evil_png, out_png, "--level=metadata", "--strip-color-profile", "--verify"])
+    chunks, _ = inspect_png_chunks(out_png.read_bytes())
+    assert all(c in core for c in chunks), f"--strip-color-profile left chunks: {chunks}"
 
     # 1b. JPEG with APP1 EXIF, APP1 XMP, COM comment, and trailing EOF secret
     raw_jpg = tmp / "raw.jpg"
@@ -281,13 +289,18 @@ def test_lsb_stego_removal(tmp: Path):
         out_path = tmp / f"lsb_clean_{lvl}.png"
         run_cli(["--clean", stego_path, out_path, f"--level={lvl}", "--no-crop"])
         cleaned = np.array(Image.open(out_path).convert("RGB"))
-        # LSB bit-0 and bit-1 should no longer carry payload (multiple-of-4 rounding clears 2 LSBs)
-        extracted_bits = cleaned & 0x03
-        # Check bit-0 accuracy against payload bit-0 (0xFF/255 pixels have bit0=1, all others have bit0=0!)
-        non_sat = cleaned < 254
-        nonzero_lsb_ratio = float(np.mean((extracted_bits[non_sat]) != 0))
-        assert nonzero_lsb_ratio == 0.0, f"2-bit LSB not completely cleared in {lvl}: {nonzero_lsb_ratio}"
-    print("  PASS: 1-bit & 2-bit LSB steganography 100% destroyed across all modes.")
+        # Only pixels that actually carried payload variation are meaningful (not saturated 0/255)
+        carrier = (stego > 0) & (stego < 255)
+        for bit in (0, 1):
+            got = (cleaned[carrier] >> bit) & 1
+            want = (payload_2bit[carrier] >> bit) & 1
+            acc = float(np.mean(got == want))
+            assert 0.45 <= acc <= 0.55, f"LSB bit{bit} payload survived in {lvl}: extraction accuracy {acc:.3f}"
+        # Anti-fingerprint: output must not collapse onto a fixed lattice (e.g. multiples of 4)
+        mid = cleaned[(cleaned > 0) & (cleaned < 255)]
+        lattice_ratio = float(np.mean(mid % 4 == 0))
+        assert lattice_ratio < 0.40, f"Output values collapse onto a multiple-of-4 lattice in {lvl}: {lattice_ratio:.3f}"
+    print("  PASS: 1-bit & 2-bit LSB payloads randomized to chance level, no lattice fingerprint.")
 
 
 # ---------------------------------------------------------------------------
@@ -549,9 +562,9 @@ def test_cli_config_and_guard(tmp: Path):
     for required in ["[Global]", "HotKeyModel=256", "[OCR]", "OcrEngine=1", "[Privacy]", "WatermarkLevel=standard"]:
         assert required in ini_text, f"Missing {required} in config.ini"
 
-    # Smoke-test QQScreenShotGuard.exe --guard-only startup & clean exit (or single-instance exit if already active)
-    tl = subprocess.run(["tasklist", "/FI", "IMAGENAME eq QQScreenShotGuard.exe"], capture_output=True, text=True)
-    already_running = "QQScreenShotGuard.exe" in tl.stdout
+    # Smoke-test PureShotGuard.exe --guard-only startup & clean exit (or single-instance exit if already active)
+    tl = subprocess.run(["tasklist", "/FI", "IMAGENAME eq PureShotGuard.exe"], capture_output=True, text=True)
+    already_running = "PureShotGuard.exe" in tl.stdout
     proc = subprocess.Popen([str(GUARD_EXE), "--guard-only"])
     time.sleep(1.5)
     if already_running:
@@ -559,10 +572,115 @@ def test_cli_config_and_guard(tmp: Path):
         assert rc == 0, f"Single-instance guard check failed with code {rc}"
         print("  PASS: CLI, batch, config.ini, and single-instance Guard mutex check passed.")
     else:
-        assert proc.poll() is None, f"QQScreenShotGuard.exe exited prematurely with code {proc.returncode}"
+        assert proc.poll() is None, f"PureShotGuard.exe exited prematurely with code {proc.returncode}"
         proc.terminate()
         proc.wait(timeout=5)
-        print("  PASS: CLI, batch, config.ini, and QQScreenShotGuard.exe smoke test passed.")
+        print("  PASS: CLI, batch, config.ini, and PureShotGuard.exe smoke test passed.")
+
+
+# ---------------------------------------------------------------------------
+# Test 8: Output container always matches the file name; unsupported formats are never mislabelled
+# ---------------------------------------------------------------------------
+def test_format_consistency(tmp: Path):
+    print("[Test 8] Output format / extension consistency (JPEG-in-.png, TIFF, GIF, WebP)...")
+    base = make_synthetic_ui_screenshot(200, 150)
+
+    disguised = tmp / "ScreenShot_disguised.png"  # JPEG bytes behind a .png name
+    base.save(disguised, format="JPEG", quality=90)
+    run_cli(["--clean", disguised, "--level=standard"])
+    assert disguised.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n", "a .png output must contain PNG data"
+
+    tif = tmp / "ScreenShot_scan.tif"
+    base.save(tif, format="TIFF")
+    run_cli(["--clean", tif, "--level=standard"])
+    with Image.open(tif) as im:
+        assert im.format == "TIFF", f"TIFF in-place clean wrote {im.format}"
+
+    gif = tmp / "anim.gif"
+    base.convert("P").save(gif, format="GIF")
+    before = gif.read_bytes()
+    proc = run_cli(["--clean", gif, "--level=standard"], check=False)
+    assert proc.returncode != 0, "GIF cannot be purified losslessly and must be rejected"
+    assert gif.read_bytes() == before, "rejected GIF must be left untouched"
+
+    webp = tmp / "photo.webp"
+    base.save(webp, format="WEBP", quality=90)
+    raw = webp.read_bytes()
+    def riff_chunk(fourcc: bytes, data: bytes) -> bytes:
+        return fourcc + struct.pack("<I", len(data)) + data + (b"\x00" if len(data) & 1 else b"")
+    body = raw[12:] + riff_chunk(b"qqWM", b"PRIVATE_TRACKING_CHUNK") + riff_chunk(b"EXIF", b"Exif\x00\x00ID")
+    webp.write_bytes(b"RIFF" + struct.pack("<I", 4 + len(body)) + b"WEBP" + body)
+    proc = run_cli(["--clean", webp, "--level=standard"])
+    cleaned = webp.read_bytes()
+    assert cleaned[:4] == b"RIFF" and cleaned[8:12] == b"WEBP", "WebP must stay WebP"
+    assert b"PRIVATE_TRACKING_CHUNK" not in cleaned, "unknown/private WebP chunk survived (whitelist)"
+    assert b"Exif" not in cleaned
+    assert "only metadata was removed" in proc.stdout, proc.stdout
+    print("  PASS: containers match file names; GIF rejected untouched; WebP whitelisted.")
+
+
+# ---------------------------------------------------------------------------
+# Test 9: Mark-of-the-Web (Zone.Identifier) and file identity survive cleaning
+# ---------------------------------------------------------------------------
+def test_motw_preserved(tmp: Path):
+    print("[Test 9] Mark-of-the-Web preserved on in-place and copy cleaning...")
+    src = tmp / "downloaded.png"
+    make_synthetic_ui_screenshot(160, 120).save(src)
+    with open(str(src) + ":Zone.Identifier", "w") as f:
+        f.write("[ZoneTransfer]\nZoneId=3\nHostUrl=https://example.invalid/\n")
+    ctime_before = os.stat(src).st_birthtime if hasattr(os.stat(src), "st_birthtime") else os.stat(src).st_ctime
+    time.sleep(0.05)
+    run_cli(["--clean", src, "--level=standard"])
+    with open(str(src) + ":Zone.Identifier") as f:
+        assert "ZoneId=3" in f.read(), "in-place cleaning dropped Zone.Identifier"
+    ctime_after = os.stat(src).st_birthtime if hasattr(os.stat(src), "st_birthtime") else os.stat(src).st_ctime
+    assert abs(ctime_after - ctime_before) < 1e-3, "in-place cleaning changed the file creation time"
+
+    copy_out = tmp / "downloaded_clean.png"
+    run_cli(["--clean", src, copy_out, "--level=metadata"])
+    with open(str(copy_out) + ":Zone.Identifier") as f:
+        assert "ZoneId=3" in f.read(), "cleaned copy lost the Mark-of-the-Web"
+    print("  PASS: Zone.Identifier and creation time preserved.")
+
+
+# ---------------------------------------------------------------------------
+# Test 10: Colour-critical JPEG segments
+# ---------------------------------------------------------------------------
+def test_jpeg_color_segments(tmp: Path):
+    print("[Test 10] JPEG APP14 Adobe kept; ICC kept only when KeepColorProfile=1...")
+    base = make_synthetic_ui_screenshot(160, 120)
+    raw = tmp / "cmyk_like.jpg"
+    base.save(raw, format="JPEG", quality=92)
+    data = raw.read_bytes()
+    app14 = b"\xFF\xEE" + struct.pack(">H", 2 + 12) + b"Adobe\x00\x64\x00\x00\x00\x00\x01"
+    icc_payload = b"ICC_PROFILE\x00\x01\x01" + b"FAKEICC" * 4
+    app2 = b"\xFF\xE2" + struct.pack(">H", 2 + len(icc_payload)) + icc_payload
+    exif = b"\xFF\xE1" + struct.pack(">H", 2 + 14) + b"Exif\x00\x00TRACE_ID"
+    src = tmp / "color_segments.jpg"
+    src.write_bytes(data[:2] + app14 + app2 + exif + data[2:])
+
+    out_keep = tmp / "color_keep.jpg"
+    run_cli(["--clean", src, out_keep, "--level=metadata", "--verify"])
+    segs, _ = inspect_jpeg_segments(out_keep.read_bytes())
+    assert "0xEE" in segs, "APP14 Adobe colour transform segment was removed"
+    assert "0xE2" in segs, "ICC profile should be kept with KeepColorProfile=1"
+    assert "0xE1" not in segs
+
+    out_strip = tmp / "color_strip.jpg"
+    run_cli(["--clean", src, out_strip, "--level=metadata", "--strip-color-profile", "--verify"])
+    segs, _ = inspect_jpeg_segments(out_strip.read_bytes())
+    assert "0xEE" in segs and "0xE2" not in segs and "0xE1" not in segs, segs
+    print("  PASS: APP14 preserved, ICC handling follows KeepColorProfile.")
+
+
+def run_unit_tests():
+    print("[Test 11] C++ unit tests (clipboard policy, wildcard matching)...")
+    exe = REPO_ROOT / "build" / "unit_tests.exe"
+    assert exe.exists(), f"{exe} missing; build.ps1 builds it"
+    proc = subprocess.run([str(exe)], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    print("    " + proc.stdout.strip().replace("\n", "\n    "))
+    assert proc.returncode == 0, proc.stderr
+    print("  PASS: unit tests passed.")
 
 
 def main():
@@ -579,8 +697,12 @@ def main():
         test_dwt_dct_blind_watermark(tmp)
         test_visual_quality(tmp)
         test_cli_config_and_guard(tmp)
+        test_format_consistency(tmp)
+        test_motw_preserved(tmp)
+        test_jpeg_color_segments(tmp)
+    run_unit_tests()
 
-    print("\nALL 7 VERIFICATION SUITES PASSED!")
+    print("\nALL 11 VERIFICATION SUITES PASSED!")
 
 
 if __name__ == "__main__":

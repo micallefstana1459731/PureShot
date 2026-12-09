@@ -1,5 +1,6 @@
 #include "watermark_remover.h"
 #include "gdiplus_codec.h"
+#include "parallel.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -9,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -149,6 +151,10 @@ void remove_spatial_screen_watermark(ImageBuffer& img, WatermarkLevel level, Pur
     const std::vector<uint8_t>& src = img.pixels;
     std::vector<uint8_t> dst = img.pixels;
 
+    std::atomic<size_t> flat_total{0};
+    std::atomic<size_t> edge_total{0};
+
+    parallel_bands(h, 32, [&](int row_begin, int row_end, int) {
     size_t flat_cnt = 0;
     size_t edge_cnt = 0;
 
@@ -156,7 +162,7 @@ void remove_spatial_screen_watermark(ImageBuffer& img, WatermarkLevel level, Pur
     std::array<uint8_t, 25> win_g{};
     std::array<uint8_t, 25> win_b{};
 
-    for (int y = 0; y < h; ++y) {
+    for (int y = row_begin; y < row_end; ++y) {
         int y0 = std::max(0, y - radius);
         int y1 = std::min(h - 1, y + radius);
         for (int x = 0; x < w; ++x) {
@@ -174,10 +180,14 @@ void remove_spatial_screen_watermark(ImageBuffer& img, WatermarkLevel level, Pur
                     uint8_t r = row[nx * 4 + 0];
                     uint8_t g = row[nx * 4 + 1];
                     uint8_t b = row[nx * 4 + 2];
-                    win_r[count] = r;
-                    win_g[count] = g;
-                    win_b[count] = b;
-                    ++count;
+                    // The flat-panel median is taken over the neighbours only (centre excluded) so the
+                    // replacement value never depends on the pixel's own (possibly payload-carrying) value.
+                    if (ny != y || nx != x) {
+                        win_r[count] = r;
+                        win_g[count] = g;
+                        win_b[count] = b;
+                        ++count;
+                    }
                     if (r < rmin) rmin = r;
                     if (r > rmax) rmax = r;
                     if (g < gmin) gmin = g;
@@ -265,11 +275,14 @@ void remove_spatial_screen_watermark(ImageBuffer& img, WatermarkLevel level, Pur
             }
         }
     }
+    flat_total.fetch_add(flat_cnt);
+    edge_total.fetch_add(edge_cnt);
+    });
 
     img.pixels.swap(dst);
     if (stats) {
-        stats->flat_pixels_median_filtered = flat_cnt;
-        stats->edge_pixels_bilateral_filtered = edge_cnt;
+        stats->flat_pixels_median_filtered = flat_total.load();
+        stats->edge_pixels_bilateral_filtered = edge_total.load();
     }
 }
 
@@ -384,50 +397,55 @@ struct Dct8x8 {
 };
 
 // Stage 3: Edge-protected 4:4:4 frequency-domain scrubbing (bilateral chroma + edge-protected Haar DWT + LL1 pair scrub + shifted 8x8 DCT)
-void scrub_frequency_domain(ImageBuffer& img, WatermarkLevel level, FastRng& rng) {
+// All per-pixel / per-block loops run in parallel bands; every band owns an independent CSPRNG-seeded generator.
+void scrub_frequency_domain(ImageBuffer& img, WatermarkLevel level) {
     int w = img.width;
     int h = img.height;
     size_t n = img.pixel_count();
 
     std::vector<float> Y(n), Cb(n), Cr(n);
-    for (size_t i = 0; i < n; ++i) {
-        float r = static_cast<float>(img.pixels[i * 4 + 0]);
-        float g = static_cast<float>(img.pixels[i * 4 + 1]);
-        float b = static_cast<float>(img.pixels[i * 4 + 2]);
-        Y[i] = 0.299f * r + 0.587f * g + 0.114f * b;
-        Cb[i] = 128.0f - 0.168736f * r - 0.331264f * g + 0.5f * b;
-        Cr[i] = 128.0f + 0.5f * r - 0.418688f * g - 0.081312f * b;
-    }
+    parallel_bands(h, 64, [&](int y0, int y1, int) {
+        for (size_t i = static_cast<size_t>(y0) * w; i < static_cast<size_t>(y1) * w; ++i) {
+            float r = static_cast<float>(img.pixels[i * 4 + 0]);
+            float g = static_cast<float>(img.pixels[i * 4 + 1]);
+            float b = static_cast<float>(img.pixels[i * 4 + 2]);
+            Y[i] = 0.299f * r + 0.587f * g + 0.114f * b;
+            Cb[i] = 128.0f - 0.168736f * r - 0.331264f * g + 0.5f * b;
+            Cr[i] = 128.0f + 0.5f * r - 0.418688f * g - 0.081312f * b;
+        }
+    });
 
     // 3a. Edge-gated bilateral chroma smoothing (preserves crisp 4:4:4 colored UI text & icons)
     {
         std::vector<float> cb2(n), cr2(n);
-        for (int y = 0; y < h; ++y) {
-            int ym = std::max(0, y - 1);
-            int yp = std::min(h - 1, y + 1);
-            for (int x = 0; x < w; ++x) {
-                int xm = std::max(0, x - 1);
-                int xp = std::min(w - 1, x + 1);
-                size_t cidx = static_cast<size_t>(y) * w + x;
-                float cy = Y[cidx];
-                float ccb = Cb[cidx];
-                float ccr = Cr[cidx];
-                float sb = 0.0f, sr = 0.0f, sw = 0.0f;
-                for (int ny : {ym, y, yp}) {
-                    for (int nx : {xm, x, xp}) {
-                        size_t idx = static_cast<size_t>(ny) * w + nx;
-                        if (std::abs(Y[idx] - cy) <= 12.0f &&
-                            (std::abs(Cb[idx] - ccb) + std::abs(Cr[idx] - ccr)) <= 18.0f) {
-                            sb += Cb[idx];
-                            sr += Cr[idx];
-                            sw += 1.0f;
+        parallel_bands(h, 32, [&](int row_begin, int row_end, int) {
+            for (int y = row_begin; y < row_end; ++y) {
+                int ym = std::max(0, y - 1);
+                int yp = std::min(h - 1, y + 1);
+                for (int x = 0; x < w; ++x) {
+                    int xm = std::max(0, x - 1);
+                    int xp = std::min(w - 1, x + 1);
+                    size_t cidx = static_cast<size_t>(y) * w + x;
+                    float cy = Y[cidx];
+                    float ccb = Cb[cidx];
+                    float ccr = Cr[cidx];
+                    float sb = 0.0f, sr = 0.0f, sw = 0.0f;
+                    for (int ny : {ym, y, yp}) {
+                        for (int nx : {xm, x, xp}) {
+                            size_t idx = static_cast<size_t>(ny) * w + nx;
+                            if (std::abs(Y[idx] - cy) <= 12.0f &&
+                                (std::abs(Cb[idx] - ccb) + std::abs(Cr[idx] - ccr)) <= 18.0f) {
+                                sb += Cb[idx];
+                                sr += Cr[idx];
+                                sw += 1.0f;
+                            }
                         }
                     }
+                    cb2[cidx] = (sw > 0.0f) ? (sb / sw) : ccb;
+                    cr2[cidx] = (sw > 0.0f) ? (sr / sw) : ccr;
                 }
-                cb2[cidx] = (sw > 0.0f) ? (sb / sw) : ccb;
-                cr2[cidx] = (sw > 0.0f) ? (sr / sw) : ccr;
             }
-        }
+        });
         Cb.swap(cb2);
         Cr.swap(cr2);
     }
@@ -451,52 +469,57 @@ void scrub_frequency_domain(ImageBuffer& img, WatermarkLevel level, FastRng& rng
             float pair_jitter = is_strong ? 3.0f : 1.8f;
 
             auto scrub_ll1_blocks = [&](int ox, int oy) {
-                float blk[8][8]{};
-                float coeff[8][8]{};
-                float rec[8][8]{};
-                for (int by = oy; by + 8 <= hh; by += 8) {
-                    for (int bx = ox; bx + 8 <= hw; bx += 8) {
-                        for (int i = 0; i < 8; ++i) {
-                            for (int j = 0; j < 8; ++j) {
-                                blk[i][j] = Y[static_cast<size_t>(by + i) * w + (bx + j)] - 128.0f;
+                int block_rows = (hh - oy) / 8;
+                parallel_bands(block_rows, 4, [&](int r0, int r1, int) {
+                    FastRng rng;
+                    float blk[8][8]{};
+                    float coeff[8][8]{};
+                    float rec[8][8]{};
+                    for (int br = r0; br < r1; ++br) {
+                        int by = oy + br * 8;
+                        for (int bx = ox; bx + 8 <= hw; bx += 8) {
+                            for (int i = 0; i < 8; ++i) {
+                                for (int j = 0; j < 8; ++j) {
+                                    blk[i][j] = Y[static_cast<size_t>(by + i) * w + (bx + j)] - 128.0f;
+                                }
                             }
-                        }
-                        dct.forward(blk, coeff);
+                            dct.forward(blk, coeff);
 
-                        float max_ac = 0.0f;
-                        for (int u = 0; u < 8; ++u) {
-                            for (int v = 0; v < 8; ++v) {
-                                if (u == 0 && v == 0) continue;
-                                max_ac = std::max(max_ac, std::abs(coeff[u][v]));
+                            float max_ac = 0.0f;
+                            for (int u = 0; u < 8; ++u) {
+                                for (int v = 0; v < 8; ++v) {
+                                    if (u == 0 && v == 0) continue;
+                                    max_ac = std::max(max_ac, std::abs(coeff[u][v]));
+                                }
                             }
-                        }
-                        if (max_ac < 1.2f) continue;
+                            if (max_ac < 1.2f) continue;
 
-                        for (int u = 1; u < 8; ++u) {
-                            for (int v = u + 1; v < 8; ++v) {
-                                int freq = u + v;
-                                if (freq >= 3 && freq <= 9) {
-                                    float c1 = coeff[u][v];
-                                    float c2 = coeff[v][u];
-                                    float diff = c1 - c2;
-                                    if (std::abs(diff) <= pair_thresh) {
-                                        float avg = 0.5f * (c1 + c2);
-                                        float new_half = 0.5f * diff * pair_blend + rng.next_signed() * pair_jitter;
-                                        coeff[u][v] = avg + new_half;
-                                        coeff[v][u] = avg - new_half;
+                            for (int u = 1; u < 8; ++u) {
+                                for (int v = u + 1; v < 8; ++v) {
+                                    int freq = u + v;
+                                    if (freq >= 3 && freq <= 9) {
+                                        float c1 = coeff[u][v];
+                                        float c2 = coeff[v][u];
+                                        float diff = c1 - c2;
+                                        if (std::abs(diff) <= pair_thresh) {
+                                            float avg = 0.5f * (c1 + c2);
+                                            float new_half = 0.5f * diff * pair_blend + rng.next_signed() * pair_jitter;
+                                            coeff[u][v] = avg + new_half;
+                                            coeff[v][u] = avg - new_half;
+                                        }
                                     }
                                 }
                             }
-                        }
 
-                        dct.inverse(coeff, rec);
-                        for (int i = 0; i < 8; ++i) {
-                            for (int j = 0; j < 8; ++j) {
-                                Y[static_cast<size_t>(by + i) * w + (bx + j)] = rec[i][j] + 128.0f;
+                            dct.inverse(coeff, rec);
+                            for (int i = 0; i < 8; ++i) {
+                                for (int j = 0; j < 8; ++j) {
+                                    Y[static_cast<size_t>(by + i) * w + (bx + j)] = rec[i][j] + 128.0f;
+                                }
                             }
                         }
                     }
-                }
+                });
             };
 
             scrub_ll1_blocks(0, 0);
@@ -510,17 +533,20 @@ void scrub_frequency_domain(ImageBuffer& img, WatermarkLevel level, FastRng& rng
             haar_dwt_2d_forward(Y, w, hw, hh);
             int qw = hw / 2;
             int qh = hh / 2;
-            for (int y = 0; y < hh; ++y) {
-                for (int x = 0; x < hw; ++x) {
-                    if (y >= qh || x >= qw) {
-                        size_t idx = static_cast<size_t>(y) * w + x;
-                        float ad = std::abs(Y[idx]);
-                        if (ad >= 1.0f && ad <= 16.0f) {
-                            Y[idx] = Y[idx] * 0.82f + rng.next_signed() * 1.3f;
+            parallel_bands(hh, 64, [&](int y0, int y1, int) {
+                FastRng rng;
+                for (int y = y0; y < y1; ++y) {
+                    for (int x = 0; x < hw; ++x) {
+                        if (y >= qh || x >= qw) {
+                            size_t idx = static_cast<size_t>(y) * w + x;
+                            float ad = std::abs(Y[idx]);
+                            if (ad >= 1.0f && ad <= 16.0f) {
+                                Y[idx] = Y[idx] * 0.82f + rng.next_signed() * 1.3f;
+                            }
                         }
                     }
                 }
-            }
+            });
             haar_dwt_2d_inverse(Y, w, hw, hh);
         }
 
@@ -529,17 +555,20 @@ void scrub_frequency_domain(ImageBuffer& img, WatermarkLevel level, FastRng& rng
         float dwt_atten = is_strong ? 0.80f : 0.88f;
         float dwt_jitter = is_strong ? 1.3f : 0.8f;
 
-        for (int y = 0; y < bh; ++y) {
-            for (int x = 0; x < bw; ++x) {
-                if (y >= hh || x >= hw) {
-                    size_t idx = static_cast<size_t>(y) * w + x;
-                    float ad = std::abs(Y[idx]);
-                    if (ad >= 1.0f && ad <= detail_thresh) {
-                        Y[idx] = Y[idx] * dwt_atten + rng.next_signed() * dwt_jitter;
+        parallel_bands(bh, 64, [&](int y0, int y1, int) {
+            FastRng rng;
+            for (int y = y0; y < y1; ++y) {
+                for (int x = 0; x < bw; ++x) {
+                    if (y >= hh || x >= hw) {
+                        size_t idx = static_cast<size_t>(y) * w + x;
+                        float ad = std::abs(Y[idx]);
+                        if (ad >= 1.0f && ad <= detail_thresh) {
+                            Y[idx] = Y[idx] * dwt_atten + rng.next_signed() * dwt_jitter;
+                        }
                     }
                 }
             }
-        }
+        });
         haar_dwt_2d_inverse(Y, w, bw, bh);
     }
 
@@ -551,61 +580,67 @@ void scrub_frequency_domain(ImageBuffer& img, WatermarkLevel level, FastRng& rng
         float dct_jitter = is_strong ? 1.4f : 0.8f;
         float max_delta = is_strong ? 4.0f : 2.2f;
 
-        float blk[8][8]{};
-        float coeff[8][8]{};
-        float rec[8][8]{};
-
-        for (int by = oy; by + 8 <= h; by += 8) {
-            for (int bx = ox; bx + 8 <= w; bx += 8) {
-                for (int i = 0; i < 8; ++i) {
-                    for (int j = 0; j < 8; ++j) {
-                        blk[i][j] = Y[static_cast<size_t>(by + i) * w + (bx + j)] - 128.0f;
+        int block_rows = (h - oy) / 8;
+        parallel_bands(block_rows, 4, [&](int r0, int r1, int) {
+            FastRng rng;
+            float blk[8][8]{};
+            float coeff[8][8]{};
+            float rec[8][8]{};
+            for (int br = r0; br < r1; ++br) {
+                int by = oy + br * 8;
+                for (int bx = ox; bx + 8 <= w; bx += 8) {
+                    for (int i = 0; i < 8; ++i) {
+                        for (int j = 0; j < 8; ++j) {
+                            blk[i][j] = Y[static_cast<size_t>(by + i) * w + (bx + j)] - 128.0f;
+                        }
                     }
-                }
-                dct.forward(blk, coeff);
+                    dct.forward(blk, coeff);
 
-                float max_ac = 0.0f;
-                for (int u = 0; u < 8; ++u) {
-                    for (int v = 0; v < 8; ++v) {
-                        if (u == 0 && v == 0) continue;
-                        max_ac = std::max(max_ac, std::abs(coeff[u][v]));
+                    float max_ac = 0.0f;
+                    for (int u = 0; u < 8; ++u) {
+                        for (int v = 0; v < 8; ++v) {
+                            if (u == 0 && v == 0) continue;
+                            max_ac = std::max(max_ac, std::abs(coeff[u][v]));
+                        }
                     }
-                }
-                if (max_ac < 1.5f) continue;
+                    if (max_ac < 1.5f) continue;
 
-                for (int u = 0; u < 8; ++u) {
-                    for (int v = 0; v < 8; ++v) {
-                        int freq = u + v;
-                        if (freq >= 3 && freq <= 8) {
-                            float val = coeff[u][v];
-                            float qv = std::round(val / q_step) * q_step + rng.next_signed() * dct_jitter;
-                            float delta = std::max(-max_delta, std::min(max_delta, qv - val));
-                            coeff[u][v] = val + delta;
+                    for (int u = 0; u < 8; ++u) {
+                        for (int v = 0; v < 8; ++v) {
+                            int freq = u + v;
+                            if (freq >= 3 && freq <= 8) {
+                                float val = coeff[u][v];
+                                float qv = std::round(val / q_step) * q_step + rng.next_signed() * dct_jitter;
+                                float delta = std::max(-max_delta, std::min(max_delta, qv - val));
+                                coeff[u][v] = val + delta;
+                            }
+                        }
+                    }
+                    dct.inverse(coeff, rec);
+                    for (int i = 0; i < 8; ++i) {
+                        for (int j = 0; j < 8; ++j) {
+                            Y[static_cast<size_t>(by + i) * w + (bx + j)] = rec[i][j] + 128.0f;
                         }
                     }
                 }
-                dct.inverse(coeff, rec);
-                for (int i = 0; i < 8; ++i) {
-                    for (int j = 0; j < 8; ++j) {
-                        Y[static_cast<size_t>(by + i) * w + (bx + j)] = rec[i][j] + 128.0f;
-                    }
-                }
             }
-        }
+        });
     }
 
     // Convert YCbCr -> RGB
-    for (size_t i = 0; i < n; ++i) {
-        float yv = Y[i];
-        float cb = Cb[i] - 128.0f;
-        float cr = Cr[i] - 128.0f;
-        float r = yv + 1.402f * cr;
-        float g = yv - 0.344136f * cb - 0.714136f * cr;
-        float b = yv + 1.772f * cb;
-        img.pixels[i * 4 + 0] = clamp_u8_f(r);
-        img.pixels[i * 4 + 1] = clamp_u8_f(g);
-        img.pixels[i * 4 + 2] = clamp_u8_f(b);
-    }
+    parallel_bands(h, 64, [&](int y0, int y1, int) {
+        for (size_t i = static_cast<size_t>(y0) * w; i < static_cast<size_t>(y1) * w; ++i) {
+            float yv = Y[i];
+            float cb = Cb[i] - 128.0f;
+            float cr = Cr[i] - 128.0f;
+            float r = yv + 1.402f * cr;
+            float g = yv - 0.344136f * cb - 0.714136f * cr;
+            float b = yv + 1.772f * cb;
+            img.pixels[i * 4 + 0] = clamp_u8_f(r);
+            img.pixels[i * 4 + 1] = clamp_u8_f(g);
+            img.pixels[i * 4 + 2] = clamp_u8_f(b);
+        }
+    });
 }
 
 void crop_top_left(ImageBuffer& img, int crop_x, int crop_y) {
@@ -662,92 +697,121 @@ bool desync_geometry(ImageBuffer& img, WatermarkLevel level, bool allow_micro_cr
     return changed;
 }
 
-// Stage 6: Gradient-adaptive 4x4 Bayer micro-dithered LSB erasure
-// - Flat solid UI panels use uniform rounding (zero checkerboard, SSIM ~ 0.9997)
-// - Gradients/wallpapers use unbiased 4x4 Bayer dithering (zero 6-bit contour banding)
-void scrub_lsb(ImageBuffer& img, WatermarkLevel /*level*/, FastRng& rng) {
-    static constexpr int bayer4[4][4] = {
-        { 0,  8,  2, 10},
-        {12,  4, 14,  6},
-        { 3, 11,  1,  9},
-        {15,  7, 13,  5}
-    };
-    int rx = static_cast<int>(rng.next_u64() & 3ULL);
-    int ry = static_cast<int>((rng.next_u64() >> 2) & 3ULL);
-
+// Stage 6: Lattice-free LSB randomization
+// - Channels that are perfectly constant over their 4-neighbourhood (flat UI panels) are left untouched:
+//   they carry no per-pixel payload and stay noise-free. Stage 2 computes its flat-panel median WITHOUT the
+//   centre pixel, so a patch flattened by the median carries no trace of each pixel's own LSB payload.
+// - Every other channel value receives zero-mean CSPRNG noise drawn from {-2,-1,0,1,2} with weights
+//   {1,2,2,2,1}/8. That distribution is exactly uniform modulo 4, so the two least significant bits of the
+//   output are statistically independent of the input (1-bit and 2-bit LSB payloads are destroyed) while
+//   the mean error stays 0 and no fixed quantization lattice (e.g. "all values are multiples of 4") is left
+//   behind as a tool fingerprint.
+// - Values within 1 of the range limits get their two low bits redrawn uniformly inside the aligned
+//   [0..3] / [252..255] bucket instead, so clipping cannot bias them; large black/white areas are flat
+//   and therefore stay exact.
+void scrub_lsb(ImageBuffer& img) {
     int w = img.width;
     int h = img.height;
     std::vector<uint8_t> src = img.pixels;
 
-    for (int y = 0; y < h; ++y) {
-        int by = (y ^ ry) & 3;
-        int ym = std::max(0, y - 1);
-        int yp = std::min(h - 1, y + 1);
-        const uint8_t* row_s = src.data() + static_cast<size_t>(y) * static_cast<size_t>(w) * 4;
-        const uint8_t* row_u = src.data() + static_cast<size_t>(ym) * static_cast<size_t>(w) * 4;
-        const uint8_t* row_d = src.data() + static_cast<size_t>(yp) * static_cast<size_t>(w) * 4;
-        uint8_t* row_o = img.pixels.data() + static_cast<size_t>(y) * static_cast<size_t>(w) * 4;
+    parallel_bands(h, 64, [&](int row_begin, int row_end, int) {
+        FastRng rng;
+        uint64_t bits = 0;
+        int bits_left = 0;
+        auto next_noise = [&]() -> int {
+            if (bits_left < 4) {
+                bits = rng.next_u64();
+                bits_left = 64;
+            }
+            int sel = static_cast<int>(bits & 7ULL);
+            bool negate_two = ((bits >> 3) & 1ULL) != 0;
+            bits >>= 4;
+            bits_left -= 4;
+            // P(-1)=P(0)=P(+1)=2/8, P(+2)=P(-2)=1/8  ->  uniform modulo 4, zero mean
+            static constexpr int table[8] = {-1, -1, 0, 0, 1, 1, 2, 2};
+            int v = table[sel];
+            if (v == 2 && negate_two) v = -2;
+            return v;
+        };
 
-        for (int x = 0; x < w; ++x) {
-            int xm = std::max(0, x - 1);
-            int xp = std::min(w - 1, x + 1);
-            int thresh = bayer4[by][(x ^ rx) & 3];
-            for (int c = 0; c < 3; ++c) {
-                int v = row_s[x * 4 + c];
-                if (v == 0) {
-                    row_o[x * 4 + c] = 0;
-                } else if (v >= 254) {
-                    row_o[x * 4 + c] = 255;
-                } else {
-                    int vl = row_s[xm * 4 + c];
-                    int vr = row_s[xp * 4 + c];
-                    int vu = row_u[x * 4 + c];
-                    int vd = row_d[x * 4 + c];
-                    int c_min = std::min({v, vl, vr, vu, vd});
-                    int c_max = std::max({v, vl, vr, vu, vd});
-                    int c_span = c_max - c_min;
-                    int out_v;
-                    if (c_span >= 1 && c_span <= 6) {
-                        int base = v & ~3;
-                        int rem = v & 3;
-                        out_v = (rem * 4 > thresh) ? (base + 4) : base;
-                    } else {
-                        out_v = ((v + 2) / 4) * 4;
+        for (int y = row_begin; y < row_end; ++y) {
+            int ym = std::max(0, y - 1);
+            int yp = std::min(h - 1, y + 1);
+            const uint8_t* row_s = src.data() + static_cast<size_t>(y) * static_cast<size_t>(w) * 4;
+            const uint8_t* row_u = src.data() + static_cast<size_t>(ym) * static_cast<size_t>(w) * 4;
+            const uint8_t* row_d = src.data() + static_cast<size_t>(yp) * static_cast<size_t>(w) * 4;
+            uint8_t* row_o = img.pixels.data() + static_cast<size_t>(y) * static_cast<size_t>(w) * 4;
+
+            for (int x = 0; x < w; ++x) {
+                int xm = std::max(0, x - 1);
+                int xp = std::min(w - 1, x + 1);
+                for (int c = 0; c < 3; ++c) {
+                    int v = row_s[x * 4 + c];
+                    if (row_s[xm * 4 + c] == v && row_s[xp * 4 + c] == v &&
+                        row_u[x * 4 + c] == v && row_d[x * 4 + c] == v) {
+                        continue;
                     }
-                    if (out_v >= 254) out_v = 255;
-                    row_o[x * 4 + c] = static_cast<uint8_t>(out_v);
+                    if (v <= 1 || v >= 254) {
+                        // Near the range limits additive noise would clip and bias the LSBs:
+                        // redraw the two low bits uniformly inside the aligned [0..3] / [252..255] bucket.
+                        row_o[x * 4 + c] = static_cast<uint8_t>((v & ~3) | (next_noise() & 3));
+                    } else {
+                        row_o[x * 4 + c] = clamp_u8(v + next_noise());
+                    }
                 }
             }
         }
-    }
+    });
 }
 
 bool read_file_bytes(const std::wstring& path, std::vector<uint8_t>& out) {
-    FILE* fp = _wfopen(path.c_str(), L"rb");
-    if (!fp) return false;
-    std::fseek(fp, 0, SEEK_END);
-    long sz = std::ftell(fp);
-    std::fseek(fp, 0, SEEK_SET);
-    if (sz <= 0) {
-        std::fclose(fp);
-        return false;
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER sz{};
+    bool ok = GetFileSizeEx(h, &sz) && sz.QuadPart > 0 && sz.QuadPart < (1LL << 31);
+    if (ok) {
+        out.resize(static_cast<size_t>(sz.QuadPart));
+        DWORD got = 0;
+        ok = ReadFile(h, out.data(), static_cast<DWORD>(out.size()), &got, nullptr) && got == out.size();
     }
-    out.resize(static_cast<size_t>(sz));
-    size_t n = std::fread(out.data(), 1, static_cast<size_t>(sz), fp);
-    std::fclose(fp);
-    out.resize(n);
-    return !out.empty();
+    CloseHandle(h);
+    if (!ok) out.clear();
+    return ok;
 }
 
+bool write_all_flushed(const std::wstring& path, const std::vector<uint8_t>& data) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    bool ok = data.empty() ||
+              (WriteFile(h, data.data(), static_cast<DWORD>(data.size()), &written, nullptr) && written == data.size());
+    ok = ok && FlushFileBuffers(h);
+    CloseHandle(h);
+    return ok;
+}
+
+// Copies the Mark-of-the-Web stream so a cleaned copy of a downloaded file is still treated as untrusted.
+void copy_zone_identifier(const std::wstring& from, const std::wstring& to) {
+    std::vector<uint8_t> zone;
+    if (read_file_bytes(from + L":Zone.Identifier", zone) && !zone.empty()) {
+        write_all_flushed(to + L":Zone.Identifier", zone);
+    }
+}
+
+// Writes via a temp file. Existing targets are swapped in with ReplaceFileW, which keeps the original file's
+// identity: creation time, ACLs, attributes and alternate data streams such as Zone.Identifier (MOTW).
 bool write_file_bytes_atomic(const std::wstring& path, const std::vector<uint8_t>& data) {
     std::wstring tmp = path + L".privacy_tmp";
-    FILE* fp = _wfopen(tmp.c_str(), L"wb");
-    if (!fp) return false;
-    size_t written = data.empty() ? 0 : std::fwrite(data.data(), 1, data.size(), fp);
-    std::fclose(fp);
-    if (written != data.size()) {
+    if (!write_all_flushed(tmp, data)) {
         DeleteFileW(tmp.c_str());
         return false;
+    }
+    if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        if (ReplaceFileW(path.c_str(), tmp.c_str(), nullptr,
+                         REPLACEFILE_IGNORE_MERGE_ERRORS | REPLACEFILE_IGNORE_ACL_ERRORS, nullptr, nullptr)) {
+            return true;
+        }
     }
     if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         DeleteFileW(tmp.c_str());
@@ -756,18 +820,42 @@ bool write_file_bytes_atomic(const std::wstring& path, const std::vector<uint8_t
     return true;
 }
 
+// Container implied by the file name; empty when the extension is unknown.
 std::string format_from_extension(const std::wstring& path) {
     size_t dot = path.find_last_of(L'.');
-    if (dot == std::wstring::npos) return "PNG";
+    size_t slash = path.find_last_of(L"\\/");
+    if (dot == std::wstring::npos || (slash != std::wstring::npos && dot < slash)) return "";
     std::wstring ext = path.substr(dot + 1);
     for (wchar_t& ch : ext) {
         ch = static_cast<wchar_t>(towlower(ch));
     }
-    if (ext == L"jpg" || ext == L"jpeg") return "JPEG";
-    if (ext == L"bmp") return "BMP";
+    if (ext == L"jpg" || ext == L"jpeg" || ext == L"jfif") return "JPEG";
+    if (ext == L"bmp" || ext == L"dib") return "BMP";
     if (ext == L"webp") return "WEBP";
     if (ext == L"png") return "PNG";
-    return "PNG";
+    if (ext == L"tif" || ext == L"tiff") return "TIFF";
+    if (ext == L"gif") return "GIF";
+    return "";
+}
+
+bool is_encodable(const std::string& fmt) {
+    return fmt == "PNG" || fmt == "JPEG" || fmt == "BMP" || fmt == "TIFF";
+}
+
+// The written container always matches the output file name, so a ".png" never silently contains JPEG data.
+// Unknown extensions keep the input's container (or PNG when that cannot be re-encoded).
+std::string choose_output_format(const std::wstring& output_path, const std::string& input_fmt) {
+    std::string by_ext = format_from_extension(output_path);
+    if (!by_ext.empty()) return by_ext;
+    return is_encodable(input_fmt) ? input_fmt : "PNG";
+}
+
+bool encode_as(const ImageBuffer& img, const std::string& fmt, bool strip_meta, std::vector<uint8_t>& out) {
+    if (fmt == "JPEG") return encode_jpeg_bytes(img, 98, out, strip_meta);
+    if (fmt == "BMP") return encode_bmp_bytes(img, out);
+    if (fmt == "TIFF") return encode_tiff_bytes(img, out);
+    if (fmt == "PNG") return encode_png_bytes(img, out, strip_meta);
+    return false;
 }
 
 } // namespace
@@ -785,8 +873,6 @@ bool purify_image(ImageBuffer& img, const PurifyOptions& opts, PurifyStats* stat
         return true;
     }
 
-    FastRng rng;
-
     // Stage 1: Alpha Sanitization
     st.alpha_flattened = sanitize_alpha(img);
 
@@ -795,7 +881,7 @@ bool purify_image(ImageBuffer& img, const PurifyOptions& opts, PurifyStats* stat
 
     // Stage 3: Frequency-Domain Scrubbing (Standard & Strong)
     if (opts.level == WatermarkLevel::Standard || opts.level == WatermarkLevel::Strong) {
-        scrub_frequency_domain(img, opts.level, rng);
+        scrub_frequency_domain(img, opts.level);
         st.frequency_scrubbed = true;
     }
 
@@ -805,8 +891,8 @@ bool purify_image(ImageBuffer& img, const PurifyOptions& opts, PurifyStats* stat
     // Stage 5: 4:4:4 DCT quantization is now handled natively in Stage 3 without 4:2:0 JPEG chroma bleed
     st.jpeg_requantized = false;
 
-    // Stage 6: Unbiased 4x4 Bayer + CSPRNG Micro-Dithered LSB Erasure
-    scrub_lsb(img, opts.level, rng);
+    // Stage 6: Lattice-free CSPRNG LSB randomization (uniform mod 4, zero-mean)
+    scrub_lsb(img);
     st.lsb_scrubbed = true;
 
     st.final_width = img.width;
@@ -830,71 +916,71 @@ bool purify_file(const std::wstring& input_path,
 
     std::string fmt = detect_image_format(in_bytes);
     if (fmt == "UNKNOWN") {
-        fmt = format_from_extension(input_path);
+        std::string by_ext = format_from_extension(input_path);
+        fmt = by_ext.empty() ? "UNKNOWN" : by_ext;
     }
     result.format = fmt;
-    result.metadata = inspect_image_metadata(in_bytes);
+    result.metadata = inspect_image_metadata(in_bytes, cfg.keep_color_profile);
+
+    bool same_path = (_wcsicmp(input_path.c_str(), output_path.c_str()) == 0);
+    std::string out_fmt = choose_output_format(output_path, fmt);
+    bool keep_color = cfg.keep_color_profile;
+
+    auto finish = [&](const std::vector<uint8_t>& bytes, const std::string& written_fmt) -> bool {
+        if (!write_file_bytes_atomic(output_path, bytes)) {
+            result.error = "Failed to write output file";
+            return false;
+        }
+        if (!same_path) copy_zone_identifier(input_path, output_path);
+        result.output_bytes = bytes.size();
+        result.output_hash = fnv1a64(bytes.data(), bytes.size());
+        result.output_format = written_fmt;
+        result.success = true;
+        return true;
+    };
 
     bool do_watermark = cfg.remove_watermark && (cfg.watermark_level != WatermarkLevel::MetadataOnly);
     bool do_metadata = cfg.strip_metadata;
 
-    if (!do_watermark && !do_metadata) {
-        if (!write_file_bytes_atomic(output_path, in_bytes)) {
-            result.error = "Failed to write output file";
-            return false;
-        }
-        result.output_bytes = in_bytes.size();
-        result.success = true;
-        return true;
+    // WebP / GIF cannot be re-encoded without extra codecs: only the lossless container cleanup applies, and
+    // only when the output keeps the same container (never write foreign bytes behind a misleading extension).
+    bool pixel_reencode_possible = is_encodable(fmt) || fmt == "UNKNOWN";
+    if (do_watermark && !pixel_reencode_possible) {
+        result.watermark_skipped = true;
+        do_watermark = false;
     }
 
-    // Lossless metadata-only path
+    if (!do_watermark && !do_metadata) {
+        return finish(in_bytes, fmt);
+    }
+
+    // Lossless metadata-only path (pixels untouched)
     if (!do_watermark) {
         std::vector<uint8_t> stripped;
-        if (strip_metadata_auto(in_bytes, stripped, &result.metadata)) {
-            if (!write_file_bytes_atomic(output_path, stripped)) {
-                result.error = "Failed to write stripped file";
-                return false;
-            }
-            result.output_bytes = stripped.size();
-            result.success = true;
-            return true;
+        if (out_fmt == fmt && strip_metadata_auto(in_bytes, stripped, &result.metadata, keep_color)) {
+            return finish(stripped, fmt);
         }
-        // Fallback: GDI+ decode + clean PNG/JPEG re-encode (for GIF/TIFF)
+        if (!is_encodable(out_fmt) || (!is_encodable(fmt) && fmt != "UNKNOWN")) {
+            result.error = "Format " + fmt + " -> " + out_fmt + " is not supported (use a .png output path)";
+            return false;
+        }
+        // Container change requested (e.g. TIFF input, or .jpg -> .png): decode and re-encode cleanly.
         ImageBuffer img;
         if (!decode_image_bytes(in_bytes, img, nullptr)) {
             result.error = "Unsupported or corrupted image format";
             return false;
         }
         std::vector<uint8_t> out_bytes;
-        std::string out_fmt = format_from_extension(output_path);
-        bool ok = (out_fmt == "JPEG") ? encode_jpeg_bytes(img, 98, out_bytes, true)
-                : (out_fmt == "BMP")  ? encode_bmp_bytes(img, out_bytes)
-                                      : encode_png_bytes(img, out_bytes, true);
-        if (!ok || !write_file_bytes_atomic(output_path, out_bytes)) {
-            result.error = "Failed to encode/write cleaned file";
+        if (!encode_as(img, out_fmt, true, out_bytes)) {
+            result.error = "Failed to encode cleaned file";
             return false;
         }
-        result.output_bytes = out_bytes.size();
-        result.success = true;
-        return true;
+        return finish(out_bytes, out_fmt);
     }
 
-    // WebP: GDI+ on standard Windows does not include a WebP decoder/encoder;
-    // strip RIFF EXIF/XMP/ICCP chunks losslessly and report cleanly.
-    if (fmt == "WEBP") {
-        ImageBuffer probe;
-        if (!decode_image_bytes(in_bytes, probe, nullptr)) {
-            std::vector<uint8_t> stripped;
-            if (strip_webp_metadata(in_bytes, stripped, &result.metadata) &&
-                write_file_bytes_atomic(output_path, stripped)) {
-                result.output_bytes = stripped.size();
-                result.success = true;
-                return true;
-            }
-            result.error = "Failed to strip WebP metadata";
-            return false;
-        }
+    if (!is_encodable(out_fmt)) {
+        result.error = "Cannot write " + out_fmt + " output; choose a .png/.jpg/.bmp/.tif output path";
+        return false;
     }
 
     ImageBuffer img;
@@ -914,28 +1000,12 @@ bool purify_file(const std::wstring& input_path,
         return false;
     }
 
-    std::string out_fmt = format_from_extension(output_path);
-    if (out_fmt == "PNG" && fmt == "JPEG") out_fmt = "JPEG";
-    if (out_fmt == "PNG" && fmt == "BMP") out_fmt = "BMP";
-
     std::vector<uint8_t> out_bytes;
-    bool encoded = false;
-    if (out_fmt == "JPEG") {
-        encoded = encode_jpeg_bytes(img, 98, out_bytes, cfg.strip_metadata);
-    } else if (out_fmt == "BMP") {
-        encoded = encode_bmp_bytes(img, out_bytes);
-    } else {
-        encoded = encode_png_bytes(img, out_bytes, cfg.strip_metadata);
-    }
-
-    if (!encoded || !write_file_bytes_atomic(output_path, out_bytes)) {
-        result.error = "Failed to encode or write output file";
+    if (!encode_as(img, out_fmt, cfg.strip_metadata, out_bytes)) {
+        result.error = "Failed to encode output file";
         return false;
     }
-
-    result.output_bytes = out_bytes.size();
-    result.success = true;
-    return true;
+    return finish(out_bytes, out_fmt);
 }
 
 StegoIndicators analyze_stego_indicators(const ImageBuffer& img) {

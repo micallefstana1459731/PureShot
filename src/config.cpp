@@ -21,6 +21,7 @@ namespace {
 
 std::mutex g_log_mutex;
 std::wstring g_log_path;
+constexpr long long kLogRotateBytes = 1024 * 1024; // keep privacy_guard.log + one .1 generation
 
 std::string trim_ascii(const std::string& s) {
     size_t start = 0;
@@ -83,6 +84,15 @@ void write_log_line(const char* level, const std::string& msg) {
     char ts[64];
     std::snprintf(ts, sizeof(ts), "%04u-%02u-%02u %02u:%02u:%02u.%03u",
                   st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (GetFileAttributesExW(g_log_path.c_str(), GetFileExInfoStandard, &fad)) {
+        long long sz = (static_cast<long long>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+        if (sz >= kLogRotateBytes) {
+            std::wstring old_path = g_log_path + L".1";
+            MoveFileExW(g_log_path.c_str(), old_path.c_str(), MOVEFILE_REPLACE_EXISTING);
+        }
+    }
 
     FILE* fp = _wfopen(g_log_path.c_str(), L"ab");
     if (!fp) return;
@@ -147,6 +157,8 @@ std::vector<std::string> build_privacy_section_lines(const PrivacyConfig& cfg) {
     lines.push_back(std::string("WatchClipboard=") + (cfg.watch_clipboard ? "1" : "0"));
     lines.push_back(";剪贴板净化范围: all(所有剪贴板截图) / qqscreenshot(仅QQScreenShot运行期间)");
     lines.push_back("ClipboardScope=" + (cfg.clipboard_scope == "qqscreenshot" ? std::string("qqscreenshot") : std::string("all")));
+    lines.push_back(";剪贴板里同时有文字/网页/文件/Office数据时不处理图片, 避免复制Excel单元格或网页内容被替换成图片(1=开启, 0=关闭)");
+    lines.push_back(std::string("ClipboardSkipRichContent=") + (cfg.clipboard_skip_rich ? "1" : "0"));
     lines.push_back(";实时监控常见保存目录并自动净化新保存的截图文件(1=开启, 0=关闭)");
     lines.push_back(std::string("WatchFolders=") + (cfg.watch_folders ? "1" : "0"));
     lines.push_back(";监控目录列表(分号分隔, 支持 %DESKTOP%, %PICTURES%, %DOWNLOADS% 及环境变量)");
@@ -165,6 +177,8 @@ std::vector<std::string> build_privacy_section_lines(const PrivacyConfig& cfg) {
     lines.push_back(std::string("ExitWithQQScreenShot=") + (cfg.exit_with_qqscreenshot ? "1" : "0"));
     lines.push_back(";Standard/Strong模式下允许裁切1~2像素边缘以破坏固定网格水印(1=允许, 0=严格保持原分辨率)");
     lines.push_back(std::string("AllowMicroCrop=") + (cfg.allow_micro_crop ? "1" : "0"));
+    lines.push_back(";仅去元数据(metadata)模式下保留纯色彩信息(sRGB/gAMA/cHRM/ICC), 避免广色域截图偏色; 0=连色彩配置一并删除(1=保留, 0=删除)");
+    lines.push_back(std::string("KeepColorProfile=") + (cfg.keep_color_profile ? "1" : "0"));
     return lines;
 }
 
@@ -246,6 +260,7 @@ bool load_privacy_config(const std::wstring& ini_path, PrivacyConfig& out) {
             std::string s = to_lower_ascii(val);
             out.clipboard_scope = (s == "qqscreenshot") ? "qqscreenshot" : "all";
         }
+        else if (key == "clipboardskiprichcontent") out.clipboard_skip_rich = parse_bool_str(val, out.clipboard_skip_rich);
         else if (key == "watchfolders") out.watch_folders = parse_bool_str(val, out.watch_folders);
         else if (key == "watchpaths") out.watch_paths = val;
         else if (key == "filepatterns") out.file_patterns = val;
@@ -255,6 +270,7 @@ bool load_privacy_config(const std::wstring& ini_path, PrivacyConfig& out) {
         else if (key == "launchqqscreenshot") out.launch_qqscreenshot = parse_bool_str(val, out.launch_qqscreenshot);
         else if (key == "exitwithqqscreenshot") out.exit_with_qqscreenshot = parse_bool_str(val, out.exit_with_qqscreenshot);
         else if (key == "allowmicrocrop") out.allow_micro_crop = parse_bool_str(val, out.allow_micro_crop);
+        else if (key == "keepcolorprofile") out.keep_color_profile = parse_bool_str(val, out.keep_color_profile);
     }
     return true;
 }
@@ -419,6 +435,33 @@ std::wstring get_executable_dir() {
     std::wstring path(buf, len);
     size_t pos = path.find_last_of(L"\\/");
     return (pos == std::wstring::npos) ? L"." : path.substr(0, pos);
+}
+
+std::wstring file_name_of(const std::wstring& path) {
+    size_t slash = path.find_last_of(L"\\/");
+    return (slash == std::wstring::npos) ? path : path.substr(slash + 1);
+}
+
+std::wstring get_user_data_dir() {
+    std::wstring base = get_known_folder_path(FOLDERID_LocalAppData);
+    if (base.empty()) return {};
+    std::wstring dir = base + L"\\PureShot";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    DWORD attrs = GetFileAttributesW(dir.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY)) return {};
+    return dir;
+}
+
+std::wstring resolve_writable_path(const std::wstring& preferred_dir, const std::wstring& file_name) {
+    std::wstring preferred = preferred_dir + L"\\" + file_name;
+    HANDLE h = CreateFileW(preferred.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        CloseHandle(h);
+        return preferred;
+    }
+    std::wstring fallback_dir = get_user_data_dir();
+    return fallback_dir.empty() ? preferred : (fallback_dir + L"\\" + file_name);
 }
 
 void set_log_file_path(const std::wstring& log_path) {

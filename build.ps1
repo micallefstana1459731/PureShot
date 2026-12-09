@@ -44,6 +44,7 @@ $CommonSources = @(
 
 $GuardSources = $CommonSources + @(
     (Join-Path $SrcDir "launcher.cpp"),
+    (Join-Path $SrcDir "clipboard_policy.cpp"),
     (Join-Path $SrcDir "clipboard_guard.cpp"),
     (Join-Path $SrcDir "folder_watcher.cpp"),
     (Join-Path $SrcDir "tray_app.cpp"),
@@ -80,16 +81,30 @@ $Libs = @(
     "-luuid"
 )
 
-$GuardExe = Join-Path $OutDir "QQScreenShotGuard.exe"
-$CliExe = Join-Path $OutDir "QQScreenShotClean.exe"
+$GuardExe = Join-Path $OutDir "PureShotGuard.exe"
+$CliExe = Join-Path $OutDir "PureShotClean.exe"
 
 Write-Host "Building $GuardExe ..."
 & $gxx @CommonFlags "-mwindows" "-municode" @GuardSources "-o" $GuardExe @Libs
-if ($LASTEXITCODE -ne 0) { throw "Failed to build QQScreenShotGuard.exe" }
+if ($LASTEXITCODE -ne 0) { throw "Failed to build PureShotGuard.exe" }
 
 Write-Host "Building $CliExe ..."
 & $gxx @CommonFlags "-mconsole" @CliSources "-o" $CliExe @Libs
-if ($LASTEXITCODE -ne 0) { throw "Failed to build QQScreenShotClean.exe" }
+if ($LASTEXITCODE -ne 0) { throw "Failed to build PureShotClean.exe" }
+
+$UnitDir = Join-Path $RepoRoot "build"
+if (-not (Test-Path $UnitDir)) {
+    New-Item -ItemType Directory -Path $UnitDir -Force | Out-Null
+}
+$UnitExe = Join-Path $UnitDir "unit_tests.exe"
+$UnitSources = @(
+    (Join-Path $RepoRoot "tests\unit_tests.cpp"),
+    (Join-Path $SrcDir "clipboard_policy.cpp"),
+    (Join-Path $SrcDir "config.cpp")
+)
+Write-Host "Building $UnitExe ..."
+& $gxx @CommonFlags "-mconsole" @UnitSources "-o" $UnitExe @Libs
+if ($LASTEXITCODE -ne 0) { throw "Failed to build unit_tests.exe" }
 
 Write-Host "Build succeeded!"
 Get-Item $GuardExe, $CliExe | Select-Object Name, Length, LastWriteTime | Format-Table -AutoSize

@@ -5,6 +5,16 @@
 
 namespace qqss {
 
+// FNV-1a 64-bit over a byte range (used for content identity, not for security).
+inline uint64_t fnv1a64(const uint8_t* data, size_t n) {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < n; ++i) {
+        h ^= data[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
 struct ImageBuffer {
     int width = 0;
     int height = 0;

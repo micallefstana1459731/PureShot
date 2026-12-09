@@ -46,6 +46,9 @@ struct PurifyResult {
     PurifyStats stats;
     size_t input_bytes = 0;
     size_t output_bytes = 0;
+    uint64_t output_hash = 0;        // FNV-1a of the bytes written (lets watchers recognise their own output)
+    std::string output_format;       // container actually written: PNG / JPEG / BMP / TIFF / WEBP
+    bool watermark_skipped = false;  // pixels left untouched (format cannot be re-encoded, e.g. WebP)
 };
 
 bool purify_image(ImageBuffer& img, const PurifyOptions& opts, PurifyStats* stats = nullptr);

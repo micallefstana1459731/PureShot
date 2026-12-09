@@ -56,6 +56,24 @@ bool is_png_critical_or_transparency(const char type[4]) {
            std::memcmp(type, "IEND", 4) == 0;
 }
 
+bool is_png_color_chunk(const char type[4]) {
+    return std::memcmp(type, "sRGB", 4) == 0 ||
+           std::memcmp(type, "gAMA", 4) == 0 ||
+           std::memcmp(type, "cHRM", 4) == 0 ||
+           std::memcmp(type, "cICP", 4) == 0 ||
+           std::memcmp(type, "iCCP", 4) == 0;
+}
+
+// WebP chunks needed to decode still / animated / alpha images.
+bool is_webp_image_chunk(const char fourcc[4]) {
+    return std::memcmp(fourcc, "VP8 ", 4) == 0 ||
+           std::memcmp(fourcc, "VP8L", 4) == 0 ||
+           std::memcmp(fourcc, "VP8X", 4) == 0 ||
+           std::memcmp(fourcc, "ALPH", 4) == 0 ||
+           std::memcmp(fourcc, "ANIM", 4) == 0 ||
+           std::memcmp(fourcc, "ANMF", 4) == 0;
+}
+
 } // namespace
 
 std::string detect_image_format(const std::vector<uint8_t>& bytes) {
@@ -87,7 +105,8 @@ std::string detect_image_format(const std::vector<uint8_t>& bytes) {
     return "UNKNOWN";
 }
 
-bool strip_png_metadata(const std::vector<uint8_t>& in, std::vector<uint8_t>& out, MetadataReport* report) {
+bool strip_png_metadata(const std::vector<uint8_t>& in, std::vector<uint8_t>& out, MetadataReport* report,
+                        bool keep_color) {
     if (detect_image_format(in) != "PNG") {
         return false;
     }
@@ -111,7 +130,11 @@ bool strip_png_metadata(const std::vector<uint8_t>& in, std::vector<uint8_t>& ou
         char type[5]{};
         std::memcpy(type, in.data() + pos + 4, 4);
 
-        if (is_png_critical_or_transparency(type)) {
+        if (keep_color && is_png_color_chunk(type)) {
+            append_bytes(out, in.data() + pos, static_cast<size_t>(chunk_total));
+            rep.kept_color_items.push_back(std::string("PNG:") + type);
+            pos += static_cast<size_t>(chunk_total);
+        } else if (is_png_critical_or_transparency(type)) {
             append_bytes(out, in.data() + pos, static_cast<size_t>(chunk_total));
             pos += static_cast<size_t>(chunk_total);
             if (std::memcmp(type, "IEND", 4) == 0) {
@@ -140,7 +163,8 @@ bool strip_png_metadata(const std::vector<uint8_t>& in, std::vector<uint8_t>& ou
     return true;
 }
 
-bool strip_jpeg_metadata(const std::vector<uint8_t>& in, std::vector<uint8_t>& out, MetadataReport* report) {
+bool strip_jpeg_metadata(const std::vector<uint8_t>& in, std::vector<uint8_t>& out, MetadataReport* report,
+                         bool keep_color) {
     if (detect_image_format(in) != "JPEG") {
         return false;
     }
@@ -224,6 +248,25 @@ bool strip_jpeg_metadata(const std::vector<uint8_t>& in, std::vector<uint8_t>& o
                 ++pos;
             }
             append_bytes(out, in.data() + ecs_start, pos - ecs_start);
+            continue;
+        }
+
+        // APP14 "Adobe" carries the colour transform flag (YCbCr vs YCCK/CMYK): dropping it makes
+        // CMYK / YCCK JPEGs decode with wrong colours, and it holds no identifying data.
+        if (marker == 0xEE && payload_len >= 12 && std::memcmp(seg_payload, "Adobe", 5) == 0) {
+            out.push_back(0xFF);
+            out.push_back(marker);
+            append_bytes(out, in.data() + pos, seg_len);
+            pos += seg_len;
+            continue;
+        }
+        // APP2 ICC_PROFILE: colour interpretation only, optionally retained.
+        if (keep_color && marker == 0xE2 && payload_len >= 14 && std::memcmp(seg_payload, "ICC_PROFILE", 12) == 0) {
+            out.push_back(0xFF);
+            out.push_back(marker);
+            append_bytes(out, in.data() + pos, seg_len);
+            rep.kept_color_items.push_back("JPEG:APP2_ICC");
+            pos += seg_len;
             continue;
         }
 
@@ -342,7 +385,8 @@ bool strip_bmp_metadata(const std::vector<uint8_t>& in, std::vector<uint8_t>& ou
     return true;
 }
 
-bool strip_webp_metadata(const std::vector<uint8_t>& in, std::vector<uint8_t>& out, MetadataReport* report) {
+bool strip_webp_metadata(const std::vector<uint8_t>& in, std::vector<uint8_t>& out, MetadataReport* report,
+                         bool keep_color) {
     if (detect_image_format(in) != "WEBP" || in.size() < 12) {
         return false;
     }
@@ -360,6 +404,7 @@ bool strip_webp_metadata(const std::vector<uint8_t>& in, std::vector<uint8_t>& o
 
     size_t pos = 12;
     size_t vp8x_out_offset = std::string::npos;
+    bool kept_icc = false;
 
     while (pos + 8 <= riff_end) {
         char fourcc[5]{};
@@ -370,25 +415,30 @@ bool strip_webp_metadata(const std::vector<uint8_t>& in, std::vector<uint8_t>& o
             break;
         }
 
-        if (std::memcmp(fourcc, "EXIF", 4) == 0 ||
-            std::memcmp(fourcc, "XMP ", 4) == 0 ||
-            std::memcmp(fourcc, "ICCP", 4) == 0) {
+        bool is_iccp = std::memcmp(fourcc, "ICCP", 4) == 0;
+        if (is_webp_image_chunk(fourcc) || (keep_color && is_iccp)) {
+            if (std::memcmp(fourcc, "VP8X", 4) == 0 && chunk_sz >= 4) {
+                vp8x_out_offset = out.size() + 8;
+            }
+            if (is_iccp) {
+                kept_icc = true;
+                rep.kept_color_items.push_back("WEBP:ICCP");
+            }
+            append_bytes(out, in.data() + pos, static_cast<size_t>(8ULL + padded));
+        } else {
+            // Whitelist: EXIF, XMP, ICCP (unless kept) and any unknown / private chunk are removed.
             std::string tag = fourcc;
             while (!tag.empty() && tag.back() == ' ') tag.pop_back();
             rep.stripped_items.push_back("WEBP:" + tag);
             rep.metadata_bytes_removed += static_cast<size_t>(8ULL + padded);
-        } else {
-            if (std::memcmp(fourcc, "VP8X", 4) == 0 && chunk_sz >= 4) {
-                vp8x_out_offset = out.size() + 8;
-            }
-            append_bytes(out, in.data() + pos, static_cast<size_t>(8ULL + padded));
         }
         pos += static_cast<size_t>(8ULL + padded);
     }
 
     if (vp8x_out_offset != std::string::npos && vp8x_out_offset < out.size()) {
-        // Clear ICC (0x20), EXIF (0x08), XMP (0x04) bits in VP8X flags
-        out[vp8x_out_offset] = static_cast<uint8_t>(out[vp8x_out_offset] & ~(0x20 | 0x08 | 0x04));
+        // Clear EXIF (0x08) and XMP (0x04) bits in VP8X flags, and ICC (0x20) unless the profile was kept
+        uint8_t clear_mask = static_cast<uint8_t>(0x08 | 0x04 | (kept_icc ? 0x00 : 0x20));
+        out[vp8x_out_offset] = static_cast<uint8_t>(out[vp8x_out_offset] & ~clear_mask);
     }
 
     if (out.size() >= 8) {
@@ -405,19 +455,20 @@ bool strip_webp_metadata(const std::vector<uint8_t>& in, std::vector<uint8_t>& o
     return true;
 }
 
-bool strip_metadata_auto(const std::vector<uint8_t>& in, std::vector<uint8_t>& out, MetadataReport* report) {
+bool strip_metadata_auto(const std::vector<uint8_t>& in, std::vector<uint8_t>& out, MetadataReport* report,
+                         bool keep_color) {
     std::string fmt = detect_image_format(in);
-    if (fmt == "PNG") return strip_png_metadata(in, out, report);
-    if (fmt == "JPEG") return strip_jpeg_metadata(in, out, report);
+    if (fmt == "PNG") return strip_png_metadata(in, out, report, keep_color);
+    if (fmt == "JPEG") return strip_jpeg_metadata(in, out, report, keep_color);
     if (fmt == "BMP") return strip_bmp_metadata(in, out, report);
-    if (fmt == "WEBP") return strip_webp_metadata(in, out, report);
+    if (fmt == "WEBP") return strip_webp_metadata(in, out, report, keep_color);
     return false;
 }
 
-MetadataReport inspect_image_metadata(const std::vector<uint8_t>& in) {
+MetadataReport inspect_image_metadata(const std::vector<uint8_t>& in, bool keep_color) {
     MetadataReport rep;
     std::vector<uint8_t> scratch;
-    if (!strip_metadata_auto(in, scratch, &rep)) {
+    if (!strip_metadata_auto(in, scratch, &rep, keep_color)) {
         rep.format = detect_image_format(in);
         rep.bytes_before = in.size();
         rep.bytes_after = in.size();

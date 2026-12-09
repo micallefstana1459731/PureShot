@@ -1,7 +1,9 @@
 #include "folder_watcher.h"
+#include "image_buffer.h"
 #include "watermark_remover.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 
 namespace qqss {
@@ -21,16 +23,23 @@ bool has_supported_image_ext(const std::wstring& path) {
            ext == L".bmp" || ext == L".webp" || ext == L".tif" || ext == L".tiff";
 }
 
-bool get_file_stat(const std::wstring& path, uint64_t& out_size, uint64_t& out_mtime) {
-    WIN32_FILE_ATTRIBUTE_DATA fad{};
-    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) {
-        return false;
+constexpr size_t kMaxKnownOutputs = 8192;
+
+bool hash_file(const std::wstring& path, uint64_t& out_hash) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER sz{};
+    bool ok = GetFileSizeEx(h, &sz) && sz.QuadPart > 0 && sz.QuadPart < (1LL << 31);
+    std::vector<uint8_t> buf;
+    if (ok) {
+        buf.resize(static_cast<size_t>(sz.QuadPart));
+        DWORD got = 0;
+        ok = ReadFile(h, buf.data(), static_cast<DWORD>(buf.size()), &got, nullptr) && got == buf.size();
     }
-    if (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return false;
-    out_size = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
-    out_mtime = (static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) |
-                fad.ftLastWriteTime.dwLowDateTime;
-    return true;
+    CloseHandle(h);
+    if (ok) out_hash = fnv1a64(buf.data(), buf.size());
+    return ok;
 }
 
 bool wait_for_file_ready(const std::wstring& path) {
@@ -91,8 +100,55 @@ FolderWatcher::~FolderWatcher() {
     stop();
 }
 
+bool FolderWatcher::is_known_output(uint64_t hash) {
+    std::lock_guard<std::mutex> lock(mu_);
+    return known_outputs_.count(hash) != 0;
+}
+
+void FolderWatcher::remember_output(uint64_t hash) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!known_outputs_.insert(hash).second) return;
+    known_order_.push_back(hash);
+    while (known_order_.size() > kMaxKnownOutputs) {
+        known_outputs_.erase(known_order_.front());
+        known_order_.pop_front();
+    }
+    save_known_outputs_locked();
+}
+
+void FolderWatcher::load_known_outputs() {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (known_loaded_) return;
+    known_loaded_ = true;
+    std::wstring dir = get_user_data_dir();
+    if (dir.empty()) return;
+    known_store_path_ = dir + L"\\cleaned_hashes.bin";
+    FILE* fp = _wfopen(known_store_path_.c_str(), L"rb");
+    if (!fp) return;
+    uint64_t h = 0;
+    while (std::fread(&h, sizeof(h), 1, fp) == 1) {
+        if (known_outputs_.insert(h).second) known_order_.push_back(h);
+    }
+    std::fclose(fp);
+    while (known_order_.size() > kMaxKnownOutputs) {
+        known_outputs_.erase(known_order_.front());
+        known_order_.pop_front();
+    }
+}
+
+void FolderWatcher::save_known_outputs_locked() {
+    if (known_store_path_.empty()) return;
+    std::wstring tmp = known_store_path_ + L".tmp";
+    FILE* fp = _wfopen(tmp.c_str(), L"wb");
+    if (!fp) return;
+    for (uint64_t h : known_order_) std::fwrite(&h, sizeof(h), 1, fp);
+    std::fclose(fp);
+    MoveFileExW(tmp.c_str(), known_store_path_.c_str(), MOVEFILE_REPLACE_EXISTING);
+}
+
 bool FolderWatcher::start(const PrivacyConfig& cfg, NotifyCallback cb) {
     stop();
+    load_known_outputs();
     {
         std::lock_guard<std::mutex> lock(mu_);
         cfg_ = cfg;
@@ -163,29 +219,18 @@ void FolderWatcher::process_candidate(const std::wstring& full_path) {
         return;
     }
 
-    size_t slash = full_path.find_last_of(L"\\/");
-    std::wstring filename = (slash == std::wstring::npos) ? full_path : full_path.substr(slash + 1);
+    std::wstring filename = file_name_of(full_path);
     auto patterns = parse_pattern_list(cfg.file_patterns);
     if (!should_watch_filename(filename, patterns)) return;
 
-    uint64_t sz = 0, mt = 0;
-    if (!get_file_stat(full_path, sz, mt) || sz == 0) return;
-
-    {
-        std::lock_guard<std::mutex> lock(mu_);
-        auto it = seen_files_.find(to_lower_w(full_path));
-        if (it != seen_files_.end()) {
-            ULONGLONG dt = GetTickCount64() - it->second.tick;
-            if (it->second.size == sz && it->second.mtime == mt && dt < 15000) {
-                return;
-            }
-            if (dt < 1200) {
-                return;
-            }
-        }
-    }
+    DWORD attrs = GetFileAttributesW(full_path.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY)) return;
 
     if (!wait_for_file_ready(full_path)) return;
+
+    uint64_t content_hash = 0;
+    if (!hash_file(full_path, content_hash)) return;
+    if (is_known_output(content_hash)) return; // our own output (or an identical rewrite of it)
 
     if (cfg.backup_original) {
         backup_file_if_requested(full_path);
@@ -193,22 +238,14 @@ void FolderWatcher::process_candidate(const std::wstring& full_path) {
 
     PurifyResult res;
     if (!purify_file(full_path, full_path, cfg, res)) {
-        log_warn("FolderWatcher failed to purify " + wide_to_utf8(full_path) + ": " + res.error);
+        // Log only the file name: full paths can reveal user names and folder structure.
+        log_warn("FolderWatcher failed to purify " + wide_to_utf8(filename) + ": " + res.error);
         return;
     }
-
-    uint64_t new_sz = 0, new_mt = 0;
-    get_file_stat(full_path, new_sz, new_mt);
-    {
-        std::lock_guard<std::mutex> lock(mu_);
-        seen_files_[to_lower_w(full_path)] = FileStamp{new_sz, new_mt, GetTickCount64()};
-        if (seen_files_.size() > 512) {
-            seen_files_.clear();
-        }
-    }
+    remember_output(res.output_hash);
 
     cleaned_count_.fetch_add(1);
-    log_info("Cleaned saved screenshot: " + wide_to_utf8(full_path) +
+    log_info("Cleaned saved screenshot: " + wide_to_utf8(filename) +
              " (" + std::to_string(res.input_bytes) + "B -> " + std::to_string(res.output_bytes) + "B)");
     if (cfg.notify_on_clean && cb) {
         std::wstring msg = L"已自动净化截图文件: " + filename;
