@@ -141,7 +141,7 @@ std::vector<std::string> build_privacy_section_lines(const PrivacyConfig& cfg) {
     lines.push_back(std::string("StripMetadata=") + (cfg.strip_metadata ? "1" : "0"));
     lines.push_back(";自动去除隐写水印与屏幕盲水印");
     lines.push_back(std::string("RemoveWatermark=") + (cfg.remove_watermark ? "1" : "0"));
-    lines.push_back(";水印清理强度: metadata(仅去元数据) / light(轻度LSB+透明通道) / standard(推荐,均衡去盲水印) / strong(强力去频域+几何重采样)");
+    lines.push_back(";水印清理强度: metadata(仅去元数据) / light(轻度LSB+透明通道) / standard(推荐,4:4:4边缘保护去盲水印) / strong(强力4:4:4深度频域+非对称网格错位)");
     lines.push_back("WatermarkLevel=" + watermark_level_to_string(cfg.watermark_level));
     lines.push_back(";实时监控剪贴板截图并自动净化(1=开启, 0=关闭)");
     lines.push_back(std::string("WatchClipboard=") + (cfg.watch_clipboard ? "1" : "0"));

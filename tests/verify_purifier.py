@@ -495,16 +495,16 @@ def test_visual_quality(tmp: Path):
     p_meta = psnr_u8(base_arr, np.array(Image.open(out_meta).convert("RGB")))
     assert math.isinf(p_meta), f"Metadata mode altered pixels! PSNR={p_meta}"
 
-    # light: PSNR > 38 dB
+    # light: PSNR > 45 dB, SSIM > 0.998
     out_light = tmp / "q_light.png"
     run_cli(["--clean", src, out_light, "--level=light"])
     arr_light = np.array(Image.open(out_light).convert("RGB"))
     p_light = psnr_u8(base_arr, arr_light)
     s_light = ssim_gray(base_arr, arr_light)
     print(f"    [light] PSNR={p_light:.2f} dB, SSIM={s_light:.4f}")
-    assert p_light > 38.0 and s_light > 0.98
+    assert p_light > 45.0 and s_light > 0.998
 
-    # standard: aligned PSNR > 29 dB, SSIM > 0.94
+    # standard: aligned PSNR > 42 dB, SSIM > 0.985
     out_std = tmp / "q_std.png"
     run_cli(["--clean", src, out_std, "--level=standard"])
     arr_std = np.array(Image.open(out_std).convert("RGB"))
@@ -512,20 +512,18 @@ def test_visual_quality(tmp: Path):
     p_std = psnr_u8(ref_a, std_a)
     s_std = ssim_gray(ref_a, std_a)
     print(f"    [standard] aligned PSNR={p_std:.2f} dB, SSIM={s_std:.4f}")
-    assert p_std > 29.0 and s_std > 0.94
+    assert p_std > 42.0 and s_std > 0.985
 
-    # strong: compare against equivalently rescaled reference (98.5% -> target) and full alignment
+    # strong: blur-free asymmetric prime (3,2) crop + edge-protected 4:4:4 DCT/DWT -> PSNR > 38 dB, SSIM > 0.965
     out_str = tmp / "q_str.png"
     run_cli(["--clean", src, out_str, "--level=strong"])
     arr_str = np.array(Image.open(out_str).convert("RGB"))
-    # Align by resizing back to 640x480 to evaluate crispness/readability
     ref_s, str_s = align_by_template(base_arr, arr_str)
-    # In strong mode, non-integer scale 0.985 shifts pixels at the edges; also check center crop [120:360, 160:480]
     p_str = psnr_u8(ref_s, str_s)
     s_str = ssim_gray(ref_s, str_s)
-    print(f"    [strong] PSNR={p_str:.2f} dB, SSIM={s_str:.4f}")
-    assert p_str > 22.0 and s_str > 0.85
-    print("  PASS: Visual quality within expected crispness thresholds.")
+    print(f"    [strong] aligned PSNR={p_str:.2f} dB, SSIM={s_str:.4f}")
+    assert p_str > 38.0 and s_str > 0.965
+    print("  PASS: Visual quality within strict high-clarity thresholds.")
 
 
 # ---------------------------------------------------------------------------
