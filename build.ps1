@@ -81,6 +81,28 @@ $Libs = @(
     "-luuid"
 )
 
+# Compile the icon + version resource once and link it into both executables.
+$windres = Join-Path (Split-Path -Parent $gxx) "windres.exe"
+if (-not (Test-Path $windres)) {
+    $cmd = Get-Command windres -ErrorAction SilentlyContinue
+    if ($cmd) { $windres = $cmd.Source } else { throw "windres not found next to $gxx" }
+}
+$BuildDir = Join-Path $RepoRoot "build"
+if (-not (Test-Path $BuildDir)) {
+    New-Item -ItemType Directory -Path $BuildDir -Force | Out-Null
+}
+$ResObj = Join-Path $BuildDir "resources.o"
+Write-Host "Compiling resources ..."
+Push-Location $SrcDir
+try {
+    & $windres "resources.rc" "-O" "coff" "-o" $ResObj
+    if ($LASTEXITCODE -ne 0) { throw "Failed to compile resources.rc" }
+} finally {
+    Pop-Location
+}
+$GuardSources += $ResObj
+$CliSources += $ResObj
+
 $GuardExe = Join-Path $OutDir "PureShotGuard.exe"
 $CliExe = Join-Path $OutDir "PureShotClean.exe"
 

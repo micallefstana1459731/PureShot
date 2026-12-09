@@ -1,5 +1,6 @@
 #include "tray_app.h"
 #include "launcher.h"
+#include "resource.h"
 #include "watermark_remover.h"
 
 #include <commdlg.h>
@@ -36,73 +37,13 @@ enum MenuId : UINT {
     IDM_EXIT = 1099
 };
 
-HICON create_shield_icon(bool active) {
-    const int W = 32, H = 32;
-    BITMAPV5HEADER bi{};
-    bi.bV5Size = sizeof(BITMAPV5HEADER);
-    bi.bV5Width = W;
-    bi.bV5Height = -H; // top-down
-    bi.bV5Planes = 1;
-    bi.bV5BitCount = 32;
-    bi.bV5Compression = BI_BITFIELDS;
-    bi.bV5RedMask = 0x00FF0000;
-    bi.bV5GreenMask = 0x0000FF00;
-    bi.bV5BlueMask = 0x000000FF;
-    bi.bV5AlphaMask = 0xFF000000;
-
-    void* bits = nullptr;
-    HDC hdc = GetDC(nullptr);
-    HBITMAP hbm_color = CreateDIBSection(hdc, reinterpret_cast<BITMAPINFO*>(&bi), DIB_RGB_COLORS, &bits, nullptr, 0);
-    ReleaseDC(nullptr, hdc);
-    if (!hbm_color || !bits) {
-        if (hbm_color) DeleteObject(hbm_color);
-        return LoadIconW(nullptr, IDI_SHIELD);
-    }
-
-    auto* px = static_cast<uint32_t*>(bits);
-    std::memset(px, 0, W * H * sizeof(uint32_t));
-
-    uint32_t border_col = active ? 0xFF0F766EU : 0xFF64748BU;
-    uint32_t fill_col = active ? 0xFF14B8A6U : 0xFF94A3B8U;
-    uint32_t check_col = 0xFFFFFFFFU;
-
-    for (int y = 0; y < H; ++y) {
-        for (int x = 0; x < W; ++x) {
-            double nx = (x - 15.5) / 12.5; // [-1.24, 1.24]
-            double ny = (y - 3.0) / 26.0;  // [0..1] inside shield
-            if (ny < 0.0 || ny > 1.0) continue;
-            double half_w = (ny < 0.45) ? 1.0 : std::max(0.0, 1.0 - ((ny - 0.45) / 0.55) * 0.92);
-            double ax = std::abs(nx);
-            if (ax <= half_w) {
-                bool is_border = (ax >= half_w - 0.16) || (ny <= 0.10) || (ny >= 0.92);
-                px[y * W + x] = is_border ? border_col : fill_col;
-            }
-        }
-    }
-
-    // Draw crisp checkmark inside shield
-    auto draw_dot = [&](int cx, int cy) {
-        for (int dy = -1; dy <= 1; ++dy) {
-            for (int dx = -1; dx <= 1; ++dx) {
-                int xx = cx + dx, yy = cy + dy;
-                if (xx >= 0 && xx < W && yy >= 0 && yy < H) {
-                    px[yy * W + xx] = check_col;
-                }
-            }
-        }
-    };
-    for (int i = 0; i <= 5; ++i) draw_dot(10 + i, 15 + i);
-    for (int i = 1; i <= 8; ++i) draw_dot(15 + i, 20 - i);
-
-    HBITMAP hbm_mask = CreateBitmap(W, H, 1, 1, nullptr);
-    ICONINFO ii{};
-    ii.fIcon = TRUE;
-    ii.hbmMask = hbm_mask;
-    ii.hbmColor = hbm_color;
-    HICON icon = CreateIconIndirect(&ii);
-
-    DeleteObject(hbm_mask);
-    DeleteObject(hbm_color);
+// Icons are compiled in from assets/pureshot*.ico (see src/resources.rc). Loading at the
+// small-icon metric lets Windows pick the matching frame for the current DPI.
+HICON load_tray_icon(bool active) {
+    HICON icon = static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr),
+                                               MAKEINTRESOURCEW(active ? IDI_PURESHOT : IDI_PURESHOT_PAUSED),
+                                               IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
+                                               GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
     return icon ? icon : LoadIconW(nullptr, IDI_SHIELD);
 }
 
@@ -189,8 +130,8 @@ LRESULT TrayApp::handle_message(UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 void TrayApp::create_icons() {
-    icon_active_ = create_shield_icon(true);
-    icon_paused_ = create_shield_icon(false);
+    icon_active_ = load_tray_icon(true);
+    icon_paused_ = load_tray_icon(false);
 }
 
 void TrayApp::add_tray_icon() {

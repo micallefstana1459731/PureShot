@@ -1,0 +1,33 @@
+#include <winver.h>
+#include "resource.h"
+
+// The lowest icon ID becomes the executable's icon in Explorer and the taskbar.
+IDI_PURESHOT ICON "../assets/pureshot.ico"
+IDI_PURESHOT_PAUSED ICON "../assets/pureshot-paused.ico"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION 1, 1, 0, 0
+PRODUCTVERSION 1, 1, 0, 0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404b0"
+        BEGIN
+            VALUE "CompanyName", "PureShot"
+            VALUE "FileDescription", "PureShot screenshot privacy shield"
+            VALUE "FileVersion", "1.1.0"
+            VALUE "LegalCopyright", "GPL-3.0"
+            VALUE "ProductName", "PureShot"
+            VALUE "ProductVersion", "1.1.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x804, 1200
+    END
+END

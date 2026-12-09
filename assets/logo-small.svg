@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="32" height="32">
+  <title>PureShot</title>
+  <path d="M60 6 L104 22 V58 C104 86 85 106 60 116 C35 106 16 86 16 58 V22 Z" fill="#14B8A6" stroke="#0F766E" stroke-width="6" stroke-linejoin="round"/>
+  <path d="M60 40 Q63 55 78 58 Q63 61 60 76 Q57 61 42 58 Q57 55 60 40 Z" fill="#FFFFFF"/>
+</svg>
